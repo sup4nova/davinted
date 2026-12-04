@@ -1,6 +1,6 @@
-"""Command line. Phase 1: migrate, intake, status, contact-sheet.
+"""Command line. migrate, intake, status, contact-sheet, prepare, learn, session check.
 
-Later phases add prepare, review, publish, learn and session check.
+Later phases add review and publish.
 """
 
 from __future__ import annotations
@@ -44,11 +44,11 @@ def _llm_factory(cfg):
         backend = make_backend(cfg.llm, secrets(), cfg.paths.data)
     except LlmError as exc:
         logging.getLogger("llm").warning("no LLM backend", extra={"data": {"why": str(exc)}})
-        return lambda _batch_id: None
+        return lambda _batch_id=None, **_kw: None
 
-    def make(batch_id):
+    def make(batch_id=None, *, item_id=None):
         return LlmClient(cfg.llm, backend, usage_today=usage_today(session, cfg.timezone),
-                         record=recorder(session, batch_id=batch_id))
+                         record=recorder(session, batch_id=batch_id, item_id=item_id))
 
     return make
 
@@ -107,6 +107,56 @@ def cmd_status(args, cfg) -> int:
     return 0
 
 
+def _vinted(cfg):
+    from .vinted.api import RealVinted
+
+    file = secrets().vinted_session_file or str(cfg.paths.data / "session" / "session.json")
+    return RealVinted.from_session(file)
+
+
+def cmd_prepare(args, cfg) -> int:
+    from .workers.prepare import Prepare
+
+    results = Prepare(cfg, _vinted(cfg), llm_for=_llm_factory(cfg)).run(args.limit)
+    log = logging.getLogger("prepare")
+    for r in results:
+        log.info("item", extra={"data": {"item": r.item_id, "label": r.label, "outcome": r.outcome,
+                                         "reasons": r.reasons}})
+    if not results:
+        print(json.dumps({"prepared": 0, "note": "no GROUPED item"}))
+    return 1 if any(r.outcome == "error" for r in results) else 0
+
+
+def cmd_learn(args, cfg) -> int:
+    from .workers.learn import run_learn
+
+    llm = _llm_factory(cfg)(None)
+    if llm is None:
+        print(json.dumps({"learn": "aucun moteur LLM disponible"}))
+        return 1
+    print(json.dumps({"learn": run_learn(cfg, llm)}, ensure_ascii=False))
+    return 0
+
+
+def cmd_session_check(args, cfg) -> int:
+    """Local claims always; with --online one authenticated read (login and id only, nothing else printed)."""
+    from vinted_mcp import session_info
+
+    file = secrets().vinted_session_file or str(cfg.paths.data / "session" / "session.json")
+    info = session_info(file)
+    out = {k: info.get(k) for k in ("session_state", "domain", "source", "has_refresh_token")}
+    code = 0 if info.get("logged_in") else 1
+    if args.online and info.get("logged_in"):
+        try:
+            me = _vinted(cfg).me()
+            out["online"] = {"login": me.get("login"), "id": me.get("id")}
+        except Exception as exc:  # noqa: BLE001 - report, never crash the check
+            out["online"] = f"échec : {type(exc).__name__}"
+            code = 1
+    print(json.dumps(out, ensure_ascii=False))
+    return code
+
+
 def cmd_contact_sheet(args, cfg) -> int:
     """Numbered sheets of any folder, without database or LLM: to check what the model will see."""
     from .intake.contact_sheet import plan_sheets, render_sheet
@@ -139,6 +189,15 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--watch", action="store_true", help="keep scanning every intake.scan_every_s")
     a.set_defaults(fn=cmd_intake)
     sub.add_parser("status", help="items by state, LLM spend today, items waiting for review").set_defaults(fn=cmd_status)
+    pr = sub.add_parser("prepare", help="enrich and describe GROUPED items (Vinted + one LLM call each)")
+    pr.add_argument("--limit", type=int, default=10)
+    pr.set_defaults(fn=cmd_prepare)
+    sub.add_parser("learn", help="condense review corrections into learnings.md").set_defaults(fn=cmd_learn)
+    se = sub.add_parser("session", help="Vinted session")
+    se_sub = se.add_subparsers(dest="session_cmd", required=True)
+    ck = se_sub.add_parser("check", help="is the session usable? (--online: one authenticated read)")
+    ck.add_argument("--online", action="store_true")
+    ck.set_defaults(fn=cmd_session_check)
     c = sub.add_parser("contact-sheet", help="render numbered sheets of a folder (no DB, no LLM)")
     c.add_argument("folder")
     c.add_argument("--out", default="./data/sheets-preview")

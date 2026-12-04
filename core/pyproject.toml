@@ -11,7 +11,11 @@ dependencies = [
     "pillow>=11",
     "pillow-heif>=0.20",
     "openai>=1.60",
+    "vinted-mcp @ git+https://github.com/figurophobia/vinted-mcp@95233e4",
 ]
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [project.scripts]
 autolister = "autolister.cli:main"

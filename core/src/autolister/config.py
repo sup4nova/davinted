@@ -80,6 +80,9 @@ class PrepareCfg(_Section):
     min_confidence: float = Field(0.6, ge=0, le=1)
     learnings_max: int = Field(15, ge=0)
     keyword_hints_max: int = Field(8, ge=0)
+    default_package: str = ""             # package size title to use when a category offers several (e.g. "Petit")
+    max_consecutive_errors: int = Field(3, ge=1)
+    enrichment_ttl_h: float = Field(6, gt=0)
 
 
 class PricingCfg(_Section):
@@ -175,15 +178,27 @@ def load_dotenv(path: Path) -> None:
 
 
 def load_settings(path: Path | None = None) -> Settings:
-    path = path or Path(os.environ.get("AUTOLISTER_CONFIG", "config.yaml"))
+    if path is None:
+        explicit = os.environ.get("AUTOLISTER_CONFIG")
+        path = Path(explicit) if explicit else next((c for c in (Path("config.yaml"), Path("../config.yaml"))
+                                                      if c.is_file()), Path("config.yaml"))
     if not path.is_file():
         return Settings()
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    return Settings.model_validate(data)
+    cfg = Settings.model_validate(data)
+    # relative paths mean "next to config.yaml", so running from core/ or from the repo root gives the same result
+    base = path.resolve().parent
+    for name in ("inbox", "done", "data"):
+        p = getattr(cfg.paths, name)
+        if not p.is_absolute():
+            setattr(cfg.paths, name, base / p)
+    return cfg
 
 
 def load_secrets() -> Secrets:
-    load_dotenv(Path(os.environ.get("AUTOLISTER_ENV", ".env")))
+    explicit = os.environ.get("AUTOLISTER_ENV")
+    for candidate in ([Path(explicit)] if explicit else [Path(".env"), Path("..") / ".env"]):
+        load_dotenv(candidate)
     return Secrets(**{k: os.environ[k.upper()] for k in Secrets.model_fields if k.upper() in os.environ})
 
 

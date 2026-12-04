@@ -16,7 +16,7 @@ Background and design choices: [docs/ANALYSIS.md](docs/ANALYSIS.md).
 |---|---|---|
 | 0 | Analysis of the reference repos | done |
 | 1 | `db/` schema, intake (folder and bulk modes) | done |
-| 2 | prepare (Vinted enrichment, one describe call, pricing) | next |
+| 2 | prepare (Vinted enrichment, one describe call, pricing), learn, session check | built, tests green; real trial on 3 items waits for your folders |
 | 3–9 | studio, publish, collect, market, lab, booster, Docker/Proxmox | to do |
 | S | sourcing (watch, deal score, alerts, buy, stock link), after phase 3 | analysis done, waiting for review: [docs/SOURCING_ANALYSIS.md](docs/SOURCING_ANALYSIS.md) |
 
@@ -29,6 +29,8 @@ docker compose -f deploy/compose.dev.yml up -d
 cd core && uv sync
 uv run autolister migrate
 uv run autolister intake          # one pass; --watch to keep scanning
+uv run autolister session check --online   # is the Vinted session usable?
+uv run autolister prepare --limit 3        # enrich + describe GROUPED items
 uv run autolister status
 uv run pytest
 ```
@@ -54,10 +56,9 @@ inbox/
 | Command | Phase |
 |---|---|
 | `migrate`, `intake [--watch]`, `status`, `contact-sheet` | 1 |
-| `prepare --limit N` | 2 |
+| `prepare --limit N`, `learn`, `session check [--online]` | 2 |
 | `review` | 3 |
 | `publish --limit N [--dry-run]` | 4 |
-| `learn`, `session check` | 2–4 |
 
 ## Hard rules
 
