@@ -19,6 +19,14 @@ class VintedBlocked(VintedError):
     """Vinted refused (403, anti-bot, 429). The run stops here."""
 
 
+class UncertainOutcome(VintedError):
+    """A write may or may not have gone through. Never retried: check Vinted first."""
+
+
+class ValidationRejected(VintedError):
+    """Vinted refused the content (readable field errors in the message). Retrying cannot help."""
+
+
 class VintedApi(Protocol):
     def me(self) -> dict[str, Any]: ...
     def categories(self) -> list[dict[str, Any]]: ...   # [{id, title, path, leaf}]
@@ -30,6 +38,14 @@ class VintedApi(Protocol):
     def find_brand(self, name: str, catalog_id: int) -> dict[str, Any] | None: ...  # {id, title}
     def price_suggestion(self, catalog_id: int, brand_id: int | None, condition_id: int | None,
                          image_metadata: list[dict]) -> dict[str, Any] | None: ...  # {minimum, midpoint, maximum}
+
+    # -- my own listings (publish, collect, booster) --
+    def create_listing(self, fields: dict[str, Any], photo_paths: list[Path], draft: bool) -> dict[str, Any]: ...
+    def my_listings(self) -> list[dict[str, Any]]: ...  # {id, title, price, views, favourites, is_draft, is_closed, ...}
+    def set_price(self, vinted_id: int, price: float) -> None: ...
+    def likers(self, vinted_id: int) -> list[dict[str, Any]]: ...  # {user_id, login, at}
+    def offer_to_liker(self, vinted_id: int, user_id: int, price: float, text: str | None) -> None: ...
+    def relist(self, vinted_id: int, photo_paths: list[Path]) -> dict[str, Any]: ...  # {id}
 
 
 def flat_options(opts: Any) -> list[dict[str, Any]]:
@@ -131,3 +147,81 @@ class RealVinted:
         if not ps:
             return None
         return {k: (ps.get(k) or {}).get("amount") for k in ("minimum", "midpoint", "maximum")}
+
+    # -- my own listings ---------------------------------------------------------------
+
+    @staticmethod
+    def _created_id(data: Any) -> int | None:
+        """The new listing's id, wherever Vinted puts it (item, draft or top level). None when absent."""
+        if isinstance(data, dict):
+            for key in ("item", "draft"):
+                node = data.get(key)
+                if isinstance(node, dict) and node.get("id"):
+                    return int(node["id"])
+            if data.get("id"):
+                return int(data["id"])
+        return None
+
+    def create_listing(self, fields: dict[str, Any], photo_paths: list[Path], draft: bool) -> dict[str, Any]:
+        from vinted_mcp.http import UnknownOutcomeError
+
+        try:
+            r = self.v.publish(photo_paths=[str(p) for p in photo_paths], draft=draft, **fields)
+        except UnknownOutcomeError as exc:
+            raise UncertainOutcome(f"create_listing: {exc}"[:200]) from exc
+        except Exception as exc:
+            if type(exc).__name__ == "ApiError":
+                raise VintedError(f"create_listing: {exc}"[:200]) from exc
+            raise UncertainOutcome(f"create_listing: {type(exc).__name__}") from exc
+        if not r.ok:
+            if getattr(r, "blocked", False) or r.status in (403, 429):
+                raise VintedBlocked(f"create_listing: {r.error_reason}"[:200])
+            if 400 <= r.status < 500:
+                raise ValidationRejected(f"{r.error_reason}"[:300])
+            raise VintedError(f"create_listing: {r.error_reason}"[:200])
+        new_id = self._created_id(r.data)
+        if new_id is None:  # accepted but we cannot say which listing it is: do not retry, look it up
+            raise UncertainOutcome("create_listing: accepted, but no id in the answer")
+        return {"id": new_id, "is_draft": draft}
+
+    def my_listings(self) -> list[dict[str, Any]]:
+        r = self._ok(self._call("my_listings", self.v.user_items, self.v.my_id(), per_page=96), "my_listings")
+        out = []
+        for it in r.data.get("items") or []:
+            price = it.get("price")
+            amount = price.get("amount") if isinstance(price, dict) else price
+            out.append({"id": int(it["id"]), "title": it.get("title") or "", "price": amount,
+                        "views": it.get("view_count"), "favourites": it.get("favourite_count"),
+                        "is_draft": bool(it.get("is_draft")), "is_closed": bool(it.get("is_closed")),
+                        "is_reserved": bool(it.get("is_reserved")), "is_hidden": bool(it.get("is_hidden"))})
+        return out
+
+    def set_price(self, vinted_id: int, price: float) -> None:
+        try:
+            r = self.v.edit_item(vinted_id, price=price)
+        except Exception as exc:
+            raise UncertainOutcome(f"set_price: {type(exc).__name__}") from exc
+        self._ok(r, "set_price")
+
+    def likers(self, vinted_id: int) -> list[dict[str, Any]]:
+        return self._call("likers", self.v.item_likers, vinted_id)
+
+    def offer_to_liker(self, vinted_id: int, user_id: int, price: float, text: str | None) -> None:
+        try:
+            r = self.v.offer_to_liker(vinted_id, user_id, price=price, text=text)
+        except Exception as exc:
+            raise UncertainOutcome(f"offer_to_liker: {type(exc).__name__}") from exc
+        self._ok(r, "offer_to_liker")
+
+    def relist(self, vinted_id: int, photo_paths: list[Path]) -> dict[str, Any]:
+        from vinted_mcp import automation
+
+        try:
+            out = automation.relist(self.v, vinted_id, photo_paths=[str(p) for p in photo_paths])
+        except Exception as exc:
+            raise UncertainOutcome(f"relist: {type(exc).__name__}: {exc}"[:200]) from exc
+        # the old listing is already deleted at this point: anything but a clean new id needs a human
+        new_id = out.get("new_item_id") if isinstance(out, dict) else None
+        if not new_id:
+            raise UncertainOutcome(f"relist: old listing deleted, new one not confirmed ({str(out)[:120]})")
+        return {"id": int(new_id)}
