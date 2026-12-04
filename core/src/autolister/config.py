@@ -115,6 +115,8 @@ class CollectCfg(_Section):
     market_every_h: float = 12
     market_pages: int = 2
     retention_days: int = 90
+    gone_checks_per_run: int = Field(20, ge=0)   # one request each: is this market listing still online?
+    gone_after_days: int = Field(3, ge=1)        # only check listings not seen for this long
 
 
 class LabCfg(_Section):
@@ -126,6 +128,11 @@ class BoosterCfg(_Section):
     drop_pct: float = 10
     relist_after_days: int = 30
     relist_daily_max: int = 5
+    max_relists_per_item: int = Field(1, ge=0)   # never a relist loop
+    offer_discount_pct: float = Field(10, ge=0, lt=100)
+    offer_cooldown_days: int = Field(7, ge=1)    # one offer per item and per week
+    action_interval_s: int = Field(5, ge=1)      # pause between two account actions
+    daily_max_actions: int = Field(30, ge=0)
 
 
 class StockCfg(_Section):

@@ -18,6 +18,7 @@ from sqlalchemy import select
 
 from ..config import Settings
 from ..db import session as db_session
+from ..keywords import hints as keyword_hints
 from ..llm.client import BudgetExceeded, LlmClient, LlmError
 from ..llm.prompts import DESCRIBE_SYSTEM
 from ..llm.schemas import DescribeOutput
@@ -50,7 +51,7 @@ def read_learnings(path: Path, limit: int) -> list[str]:
 
 
 def build_user_text(*, notes_text: str, label: str, candidates: list[dict[str, Any]], attributes: list[dict[str, Any]],
-                    learnings: list[str]) -> str:
+                    learnings: list[str], hints: list[str] | None = None) -> str:
     """Everything variable, after the fixed system prompt (so the prefix stays cacheable)."""
     parts = [f"Nom du dossier : {label}", "", "Notes du vendeur :", notes_text or "(aucune)", ""]
     parts.append("Catégories possibles (id: chemin) :")
@@ -61,6 +62,9 @@ def build_user_text(*, notes_text: str, label: str, candidates: list[dict[str, A
         for a in asked:
             opts = " | ".join(f"{o['id']}:{o['title']}" for o in a["options"])
             parts.append(f"- {a['code']} « {a['title']} » : {opts}")
+    if hints:
+        parts += ["", "Mots qui parlent aux acheteurs dans cette catégorie (à n'utiliser que s'ils décrivent vraiment "
+                      "l'article) : " + ", ".join(hints)]
     if learnings:
         parts += ["", "Corrections habituelles du vendeur :"] + [f"- {x}" for x in learnings]
     return "\n".join(parts)
@@ -167,7 +171,8 @@ class Prepare:
             raise BudgetExceeded("aucun moteur LLM disponible")
         user_text = build_user_text(
             notes_text=_notes_for_llm(notes), label=label, candidates=cands, attributes=per_cat["attributes"],
-            learnings=read_learnings(self.cfg.paths.learnings, self.cfg.prepare.learnings_max))
+            learnings=read_learnings(self.cfg.paths.learnings, self.cfg.prepare.learnings_max),
+            hints=keyword_hints(top, self.cfg.prepare.keyword_hints_max, session=self.session))
         try:
             out, _usage = llm.json_call("describe", DESCRIBE_SYSTEM, user_text, DescribeOutput,
                                         images=[Path(p.llm_path) for p in usable[:3]], max_tokens=1500)

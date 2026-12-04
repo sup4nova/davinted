@@ -47,6 +47,12 @@ class VintedApi(Protocol):
     def offer_to_liker(self, vinted_id: int, user_id: int, price: float, text: str | None) -> None: ...
     def relist(self, vinted_id: int, photo_paths: list[Path]) -> dict[str, Any]: ...  # {id}
 
+    # -- market watch --
+    def search_listings(self, *, text: str = "", catalog_id: int | None = None, brand_id: int | None = None,
+                        price_from: float | None = None, price_to: float | None = None,
+                        pages: int = 1) -> list[dict[str, Any]]: ...
+    def listing_exists(self, vinted_id: int) -> bool: ...
+
 
 def flat_options(opts: Any) -> list[dict[str, Any]]:
     """Options of an attribute, groups flattened, nothing truncated."""
@@ -225,3 +231,26 @@ class RealVinted:
         if not new_id:
             raise UncertainOutcome(f"relist: old listing deleted, new one not confirmed ({str(out)[:120]})")
         return {"id": int(new_id)}
+
+    # -- market watch ------------------------------------------------------------------
+
+    def search_listings(self, *, text: str = "", catalog_id: int | None = None, brand_id: int | None = None,
+                        price_from: float | None = None, price_to: float | None = None,
+                        pages: int = 1) -> list[dict[str, Any]]:
+        items = self._call("search", self.v.search_items, text, pages=pages, order="newest_first",
+                           catalog_ids=[catalog_id] if catalog_id else None, brand_ids=[brand_id] if brand_id else None,
+                           price_from=price_from, price_to=price_to)
+        return [i.to_dict() for i in items]
+
+    def listing_exists(self, vinted_id: int) -> bool:
+        from vinted_mcp.http import ApiError
+
+        try:
+            self.v.item(vinted_id)
+        except ApiError as exc:
+            if getattr(exc, "status", None) == 404:
+                return False
+            if getattr(exc, "status", None) in (403, 429) or "anti-bot" in str(exc):
+                raise VintedBlocked(f"item {vinted_id}: {exc}"[:200]) from exc
+            raise VintedError(f"item {vinted_id}: {exc}"[:200]) from exc
+        return True
