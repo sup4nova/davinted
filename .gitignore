@@ -20,3 +20,18 @@ dist/
 
 # os
 .DS_Store
+
+# extra guards against leaks
+.env.*
+!.env.example
+config.yaml
+*.cookies.json
+*.session.json
+session*.json
+*.pem
+*.key
+*.p12
+*.sqlite
+*.db
+*.log
+.claude/settings.local.json
