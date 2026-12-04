@@ -67,16 +67,3 @@ These are never implemented:
 - collection of seller profiles, other sellers' photos, or message contents.
 
 One Vinted session, used by one program. Secrets stay in `.env` and never appear in logs.
-
-## Credits
-
-Built after studying four open-source projects (full notes in [docs/ANALYSIS.md](docs/ANALYSIS.md)). No code was copied from them.
-
-| Project | Licence | What it gave us |
-|---|---|---|
-| [figurophobia/vinted-mcp](https://github.com/figurophobia/vinted-mcp) | MIT | Used as a dependency (pinned at `95233e4`): the Vinted client and session wizard. |
-| [StefanoPisciotta/vinted-automation](https://github.com/StefanoPisciotta/vinted-automation) | MIT | Ideas: state machine, atomic persistence, "verbatim list or empty" LLM choice, learnings. |
-| [gadominas/Vintly](https://github.com/gadominas/Vintly) | MIT | Ideas: price rule, "Fix with AI", token tracking, undo window. |
-| [MarkTradeink/vinted-uploader](https://github.com/MarkTradeink/vinted-uploader) | none published | Ideas only: hash manifest, photo coverage check, contact sheets. |
-
-Unofficial tool, not affiliated with Vinted. Keep your use within Vinted's terms.
