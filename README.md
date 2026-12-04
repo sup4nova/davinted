@@ -18,6 +18,7 @@ Background and design choices: [docs/ANALYSIS.md](docs/ANALYSIS.md).
 | 1 | `db/` schema, intake (folder and bulk modes) | done |
 | 2 | prepare (Vinted enrichment, one describe call, pricing) | next |
 | 3–9 | studio, publish, collect, market, lab, booster, Docker/Proxmox | to do |
+| S | sourcing (watch, deal score, alerts, buy, stock link), after phase 3 | analysis done, waiting for review: [docs/SOURCING_ANALYSIS.md](docs/SOURCING_ANALYSIS.md) |
 
 ## Quick start (development)
 
