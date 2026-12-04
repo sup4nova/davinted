@@ -32,9 +32,10 @@ def test_excluded_twice_counts_as_duplicate():
     assert check_coverage(2, out([[1]], excluded=[2, 2])).duplicated == [2]
 
 
-def test_unsure_pairs_force_review():
-    plan = plan_from_output(2, out([[1], [2]], unsure=[(1, 2)]))
-    assert plan.trusted and plan.reasons
+def test_unsure_pairs_flag_only_the_two_items_concerned():
+    plan = plan_from_output(5, out([[1], [2], [3, 4, 5]], unsure=[(1, 2)]))
+    assert plan.trusted and plan.reasons == []
+    assert sorted(plan.doubtful) == [0, 1] and "item 2" in plan.doubtful[0] and "item 1" in plan.doubtful[1]
 
 
 def test_fallback_puts_everything_aside():

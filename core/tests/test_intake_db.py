@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from types import SimpleNamespace
 
 from sqlalchemy import func, select
 
-from autolister.config import LlmCfg, Secrets
+from autolister.config import LlmCfg
 from autolister.llm.client import LlmClient
-from autolister.llm.usage import recorder, spent_today
+from autolister.llm.usage import recorder
 from autolister.models import Event, IntakeBatch, Item, LlmUsage, Photo
 from autolister.pipeline import Remote, RemoteCheck, recover_stale
 from autolister.workers.intake import Intake
@@ -101,23 +100,28 @@ def test_unstable_folder_waits(db, cfg):
 # --- bulk mode -------------------------------------------------------------------------------
 
 
-class FakeApi:
+class FakeBackend:
+    """Stands in for claude -p: returns queued answers and a plan-usage report."""
+
+    provider, model = "claude-code", "claude-haiku-5-5"
+
     def __init__(self, answers):
         self.answers = list(answers)
-        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
 
-    def create(self, **kw):
-        content = self.answers.pop(0)
-        usage = SimpleNamespace(prompt_tokens=900, completion_tokens=80, prompt_tokens_details=None,
-                                prompt_cache_hit_tokens=500)
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))], usage=usage)
+    def complete(self, function, system, user_text, images, max_tokens):
+        from autolister.llm.client import Completion
+
+        return Completion(text=self.answers.pop(0), model=self.model, input_tokens=900, cached_tokens=500,
+                          output_tokens=80, quota={"windows": {"five_hour": {"utilization": 0.2, "resets_at": 4102444800,
+                                                                             "status": "allowed"}}})
 
 
-def llm_factory(db, api, budget=1.0):
+def llm_factory(db, backend, **cfg):
+    from autolister.llm.usage import usage_today
+
     def make(batch_id):
-        return LlmClient(Secrets(llm_api_key="k"), LlmCfg(daily_budget_eur=budget),
-                         spent_today=spent_today(db, "Europe/Paris"), record=recorder(db, batch_id=batch_id),
-                         transport=api)
+        c = LlmCfg(**cfg)
+        return LlmClient(c, backend, usage_today=usage_today(db, "Europe/Paris"), record=recorder(db, batch_id=batch_id))
     return make
 
 
@@ -130,7 +134,7 @@ def bulk_folder(cfg, n=6):
 
 def test_bulk_mode_groups_and_excludes(db, cfg):
     bulk_folder(cfg)
-    api = FakeApi([('{"items": [{"photos": [1, 2, 3], "name": "jean bleu"}, {"photos": [4, 5], "name": "pull gris"}],'
+    api = FakeBackend([('{"items": [{"photos": [1, 2, 3], "name": "jean bleu"}, {"photos": [4, 5], "name": "pull gris"}],'
                    ' "excluded": [{"photo": 6, "reason": "photo du sol"}]}')])
     res = Intake(cfg, session=db, llm_for=llm_factory(db, api)).scan_once()
     assert res[0].outcome == "2 item(s) from 1 sheet(s)"
@@ -140,13 +144,14 @@ def test_bulk_mode_groups_and_excludes(db, cfg):
         excl = s.scalars(select(Photo).where(Photo.item_id.is_(None))).one()
         usage = s.scalars(select(LlmUsage)).one()
     assert excl.exclude_reason == "IA : photo du sol"
-    assert usage.function == "group" and usage.ok and usage.batch_id is not None and usage.cost_eur > 0
+    assert usage.function == "group" and usage.ok and usage.batch_id is not None and usage.cost_eur == 0
+    assert usage.quota["windows"]["five_hour"]["utilization"] == 0.2
     assert any((cfg.paths.data / "sheets").glob("batch-*-1.jpg"))
 
 
 def test_bulk_mode_incomplete_answer_goes_to_review(db, cfg):
     bulk_folder(cfg)
-    api = FakeApi(['{"items": [{"photos": [1, 2], "name": "jean"}, {"photos": [2, 3], "name": "pull"}]}'])
+    api = FakeBackend(['{"items": [{"photos": [1, 2], "name": "jean"}, {"photos": [2, 3], "name": "pull"}]}'])
     Intake(cfg, session=db, llm_for=llm_factory(db, api)).scan_once()
     by = items(db)
     assert all(i.state == "NEEDS_REVIEW" for i in by.values())
@@ -161,17 +166,22 @@ def test_bulk_mode_without_llm_or_with_bad_json(db, cfg):
     Intake(cfg, session=db).scan_once()  # no LLM configured
     by = items(db)
     assert list(by) == ["à trier (planche 1)"]
-    assert "aucune clé" in by["à trier (planche 1)"].review_reasons[0]
+    assert "aucun moteur" in by["à trier (planche 1)"].review_reasons[0]
 
 
-def test_bulk_mode_waits_when_budget_is_spent(db, cfg):
+def test_bulk_mode_waits_when_the_plan_or_call_cap_is_spent(db, cfg):
     bulk_folder(cfg, 3)
     with db() as s:
-        s.add(LlmUsage(function="describe", provider="p", model="m", cost_eur=2, ok=True))
-    res = Intake(cfg, session=db, llm_for=llm_factory(db, FakeApi([]))).scan_once()
-    assert res[0].outcome.startswith("deferred")
+        s.add(LlmUsage(function="describe", provider="p", model="m", ok=True))
+    res = Intake(cfg, session=db, llm_for=llm_factory(db, FakeBackend([]), daily_max_calls=1)).scan_once()
+    assert res[0].outcome.startswith("deferred") and "plafond" in res[0].outcome
     with db() as s:
         assert s.scalar(select(func.count()).select_from(IntakeBatch)) == 0  # nothing written, retried later
+    with db() as s:
+        s.add(LlmUsage(function="group", provider="p", model="m", ok=True, quota={"windows": {"seven_day": {
+            "utilization": 0.9, "resets_at": 4102444800, "status": "allowed"}}}))
+    res = Intake(cfg, session=db, llm_for=llm_factory(db, FakeBackend([]))).scan_once()
+    assert res[0].outcome.startswith("deferred") and "seven_day" in res[0].outcome
 
 
 # --- recovery ---------------------------------------------------------------------------------

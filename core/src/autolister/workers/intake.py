@@ -224,8 +224,9 @@ class Intake:
         readable = capture_order([r for r in fresh if r.readable])
 
         probe = self.llm_for(None)
-        if probe is not None and probe.spent_today() >= probe.cfg.daily_budget_eur:
-            return FolderResult(folder, "bulk", "deferred: daily LLM budget reached")  # retried next scan
+        why = probe.blocked() if probe is not None else None
+        if why:
+            return FolderResult(folder, "bulk", f"deferred: {why}")  # retried next scan
         with self.session() as s:  # committed now: LLM usage rows point to this batch
             batch = IntakeBatch(source_path=folder, mode="bulk", signature=sig, report={"status": "pending"})
             s.add(batch)
@@ -239,13 +240,15 @@ class Intake:
             sheet_path = sheets_dir / f"batch-{batch.id}-{k}.jpg"
             render_sheet([derived[r.id][1] for r in recs]).save(sheet_path, quality=85)
             if llm is None:
-                plan = fallback_plan(len(recs), "aucune clé LLM configurée")
+                plan = fallback_plan(len(recs), "aucun moteur LLM disponible")
             else:
                 try:
                     out, _ = group_sheet(llm, sheet_path, len(recs))
                     plan = plan_from_output(len(recs), out)
-                except BudgetExceeded:
-                    plan = fallback_plan(len(recs), "budget LLM du jour atteint")
+                except BudgetExceeded as exc:  # wait for the quota instead of dumping photos into "à trier"
+                    with self.session() as s:
+                        s.get(IntakeBatch, batch.id).report = {"status": "deferred", "why": str(exc)}
+                    return FolderResult(folder, "bulk", f"deferred: {exc}")
                 except LlmError as exc:
                     plan = fallback_plan(len(recs), str(exc)[:160])
             plans.append((recs, plan, str(sheet_path)))
@@ -256,8 +259,9 @@ class Intake:
                 if not r.readable:
                     s.add(self._photo_row(r, batch.id, derived, item_id=None, position=None))
             for k, (recs, plan, sheet_path) in enumerate(plans, 1):
-                for name, idx in plan.groups:
-                    res.items.append(self._bulk_item(s, b, name, [recs[i] for i in idx], derived, plan, sheet_path))
+                for g, (name, idx) in enumerate(plan.groups):
+                    res.items.append(self._bulk_item(s, b, name, [recs[i] for i in idx], derived, plan, sheet_path,
+                                                     doubt=plan.doubtful.get(g)))
                 for i, why in plan.excluded:
                     s.add(self._photo_row(recs[i], batch.id, derived, item_id=None, position=None,
                                           exclude=f"IA : {why}"))
@@ -274,15 +278,16 @@ class Intake:
         return res
 
     def _bulk_item(self, s: Session, batch: IntakeBatch, name: str, recs: list[PhotoRecord],
-                   derived: dict[str, tuple[Path, Path]], plan: SheetPlan, sheet: str) -> int:
+                   derived: dict[str, tuple[Path, Path]], plan: SheetPlan, sheet: str, doubt: str | None = None) -> int:
         item = Item(batch_id=batch.id, folder=batch.source_path, label=name, state=State.DETECTED.value)
         s.add(item)
         s.flush()
         for pos, r in enumerate(recs):
             s.add(self._photo_row(r, batch.id, derived, item_id=item.id, position=pos))
         s.add(Event(item_id=item.id, kind="intake", detail={"batch": batch.id, "photos": len(recs), "sheet": sheet}))
-        if plan.trusted and not plan.reasons:
+        reasons = [*plan.reasons, *([doubt] if doubt else [])]
+        if plan.trusted and not reasons:
             transition(s, item, State.GROUPED, detail={"mode": "bulk"})
         else:
-            needs_review(s, item, plan.reasons or ["Regroupement à vérifier."])
+            needs_review(s, item, reasons or ["Regroupement à vérifier."])
         return item.id

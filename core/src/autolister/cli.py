@@ -35,16 +35,19 @@ def _logging(verbose: bool) -> None:
 
 
 def _llm_factory(cfg):
+    """batch id -> LlmClient, or a factory returning None when no backend can run (reported once)."""
     from .db import session
-    from .llm.client import LlmClient
-    from .llm.usage import recorder, spent_today
+    from .llm.client import LlmClient, LlmError, make_backend
+    from .llm.usage import recorder, usage_today
 
-    sec = secrets()
-    if not sec.llm_api_key:
+    try:
+        backend = make_backend(cfg.llm, secrets(), cfg.paths.data)
+    except LlmError as exc:
+        logging.getLogger("llm").warning("no LLM backend", extra={"data": {"why": str(exc)}})
         return lambda _batch_id: None
 
     def make(batch_id):
-        return LlmClient(sec, cfg.llm, spent_today=spent_today(session, cfg.timezone),
+        return LlmClient(cfg.llm, backend, usage_today=usage_today(session, cfg.timezone),
                          record=recorder(session, batch_id=batch_id))
 
     return make
@@ -86,13 +89,17 @@ def cmd_status(args, cfg) -> int:
             "coalesce(sum(cost_eur),0) FROM llm_usage "
             "WHERE ts >= (date_trunc('day', now() AT TIME ZONE :tz) AT TIME ZONE :tz) GROUP BY function"),
             {"tz": cfg.timezone}).all()
+        quota = s.execute(text(
+            "SELECT quota FROM llm_usage WHERE quota ? 'windows' ORDER BY ts DESC, id DESC LIMIT 1")).scalar()
         review = s.execute(text(
             "SELECT id, label, state, review_reasons, questions FROM items "
             "WHERE state = 'NEEDS_REVIEW' OR jsonb_array_length(questions) > 0 ORDER BY id LIMIT 50")).all()
     out = {
         "items_by_state": states,
         "llm_today": {f: {"calls": c, "input_tokens": i, "output_tokens": o, "eur": float(e)} for f, c, i, o, e in spent},
-        "llm_budget_eur": cfg.llm.daily_budget_eur,
+        "llm_backend": cfg.llm.backend,
+        "llm_daily_max_calls": cfg.llm.daily_max_calls,
+        "llm_plan_usage": quota,
         "attention": [{"id": i, "label": label, "state": st, "reasons": r, "questions": q}
                       for i, label, st, r, q in review],
     }

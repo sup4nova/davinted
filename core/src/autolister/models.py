@@ -120,6 +120,7 @@ class LlmUsage(Base):
     cost_eur: Mapped[Decimal] = mapped_column(Numeric(10, 5), default=0)
     ok: Mapped[bool] = mapped_column(Boolean)
     error: Mapped[str | None] = mapped_column(Text)
+    quota: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
 
 
 class DecisionTrace(Base):

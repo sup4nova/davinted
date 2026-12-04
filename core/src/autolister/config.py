@@ -55,9 +55,24 @@ class TokenPrices(_Section):
     output: float = 1.10
 
 
+class ClaudeCliCfg(_Section):
+    """Claude Code in print mode, on the Claude subscription (no per-token bill)."""
+
+    path: str = "claude"                      # the claude binary
+    model: str = "sonnet"                     # alias or full model name
+    models: dict[str, str] = {"group": "haiku"}  # per-function overrides
+    max_utilization: float = Field(0.7, gt=0, le=1)  # pause above this share of a usage window
+
+    def model_for(self, function: str) -> str:
+        return self.models.get(function, self.model)
+
+
 class LlmCfg(_Section):
-    price_eur_per_mtok: TokenPrices = TokenPrices()
-    daily_budget_eur: float = Field(1.0, ge=0)
+    backend: Literal["claude-cli", "openai"] = "claude-cli"
+    daily_max_calls: int = Field(200, ge=0)  # 0 = no limit
+    claude_cli: ClaudeCliCfg = ClaudeCliCfg()
+    price_eur_per_mtok: TokenPrices = TokenPrices()  # openai backend only
+    daily_budget_eur: float = Field(1.0, ge=0)       # openai backend only
     timeout_s: int = 90
 
 

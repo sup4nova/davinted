@@ -57,23 +57,29 @@ class SheetPlan:
     excluded: list[tuple[int, str]]              # (photo index, reason)
     leftovers: list[int]                         # photos to put in an "à trier" item
     trusted: bool                                # False: every item from this sheet needs review
-    reasons: list[str]                           # readable, shown in review
+    reasons: list[str]                           # sheet-wide, shown on every item of the sheet
+    doubtful: dict[int, str] = field(default_factory=dict)  # group position -> why only that item needs review
 
 
 def plan_from_output(n: int, out: GroupOutput) -> SheetPlan:
     cov = check_coverage(n, out)
     bad = set(cov.duplicated) | set(cov.out_of_range)
-    groups = []
-    for it in out.items:
+    groups: list[tuple[str, list[int]]] = []
+    position: dict[int, int] = {}  # 1-based index in the model's answer -> index in `groups`
+    for k, it in enumerate(out.items, 1):
         idx = [p - 1 for p in it.photos if p not in bad and 1 <= p <= n]
         if idx:
+            position[k] = len(groups)
             groups.append((it.name.strip(), list(dict.fromkeys(idx))))
     excluded = [(e.photo - 1, e.reason.strip()) for e in out.excluded if e.photo not in bad and 1 <= e.photo <= n]
     leftovers = sorted({p - 1 for p in cov.missing} | {p - 1 for p in cov.duplicated})
     reasons = [] if cov.ok else [f"Regroupement IA incomplet ({cov.describe()})."]
-    if out.unsure:
-        reasons.append("L'IA hésite entre certains articles : " + ", ".join(f"{a}/{b}" for a, b in out.unsure))
-    return SheetPlan(groups, excluded, leftovers, trusted=cov.ok, reasons=reasons)
+    doubtful: dict[int, str] = {}
+    for a, b in out.unsure:
+        for mine, other in ((a, b), (b, a)):
+            if mine in position and other in position:
+                doubtful[position[mine]] = f"L'IA hésite : cet article pourrait être le même que « {out.items[other - 1].name} »."
+    return SheetPlan(groups, excluded, leftovers, trusted=cov.ok, reasons=reasons, doubtful=doubtful)
 
 
 def fallback_plan(n: int, why: str) -> SheetPlan:

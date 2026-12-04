@@ -26,3 +26,8 @@ def test_active_hours_format():
         Settings.model_validate({"publish": {"active_hours": "9h-21h"}})
     a, b = Settings().publish.window()
     assert (a.hour, b.hour) == (9, 21)
+
+
+def test_default_backend_is_the_subscription():
+    c = Settings().llm
+    assert c.backend == "claude-cli" and c.claude_cli.model_for("group") == "haiku" and c.claude_cli.model_for("describe") == "sonnet"
