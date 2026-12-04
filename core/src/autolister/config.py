@@ -1,0 +1,182 @@
+"""Settings: tunables from config.yaml, secrets from the environment (.env).
+
+Every key of config.example.yaml has a default here, and unknown keys are refused so a typo
+cannot silently fall back to a default.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from datetime import time
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class _Section(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Paths(_Section):
+    inbox: Path = Path("./inbox")
+    done: Path = Path("./done")
+    data: Path = Path("./data")
+
+    @property
+    def derived(self) -> Path:
+        return self.data / "derived"
+
+    @property
+    def learnings(self) -> Path:
+        return self.data / "learnings.md"
+
+
+class VintedCfg(_Section):
+    domain: str = "fr"
+
+
+class IntakeCfg(_Section):
+    bulk_prefix: str = "vrac"
+    stable_seconds: int = Field(20, ge=0)
+    scan_every_s: int = Field(30, ge=1)
+    upload_max_px: int = Field(1600, ge=256)
+    llm_max_px: int = Field(512, ge=128)
+    llm_jpeg_quality: int = Field(70, ge=30, le=95)
+    contact_sheet_size: int = Field(24, ge=4, le=48)
+
+
+class TokenPrices(_Section):
+    input: float = 0.27
+    cached_input: float = 0.07
+    output: float = 1.10
+
+
+class LlmCfg(_Section):
+    price_eur_per_mtok: TokenPrices = TokenPrices()
+    daily_budget_eur: float = Field(1.0, ge=0)
+    timeout_s: int = 90
+
+
+class PrepareCfg(_Section):
+    min_confidence: float = Field(0.6, ge=0, le=1)
+    learnings_max: int = Field(15, ge=0)
+    keyword_hints_max: int = Field(8, ge=0)
+
+
+class PricingCfg(_Section):
+    discount_pct: float = Field(0, ge=0, lt=100)
+    rounding: float = Field(1, gt=0)
+
+
+class PublishCfg(_Section):
+    mode: Literal["draft", "publish"] = "draft"
+    daily_quota: int = Field(100, ge=0)
+    active_hours: str = "09:00-21:00"
+    delay_min_s: int = Field(240, ge=0)
+    delay_max_s: int = Field(600, ge=0)
+    max_consecutive_errors: int = Field(3, ge=1)
+
+    @field_validator("active_hours")
+    @classmethod
+    def _hours(cls, v: str) -> str:
+        if not re.fullmatch(r"\d{2}:\d{2}-\d{2}:\d{2}", v):
+            raise ValueError("active_hours must look like 09:00-21:00")
+        return v
+
+    def window(self) -> tuple[time, time]:
+        a, b = self.active_hours.split("-")
+        return time.fromisoformat(a), time.fromisoformat(b)
+
+
+class CollectCfg(_Section):
+    own_every_h: float = 3
+    market_every_h: float = 12
+    market_pages: int = 2
+    retention_days: int = 90
+
+
+class LabCfg(_Section):
+    min_sample: int = 30
+
+
+class BoosterCfg(_Section):
+    stale_days: int = 10
+    drop_pct: float = 10
+    relist_after_days: int = 30
+    relist_daily_max: int = 5
+
+
+class StockCfg(_Section):
+    locations: list[str] = []
+
+
+class Settings(_Section):
+    timezone: str = "Europe/Paris"  # defines "today" for quotas, budgets and active hours
+    paths: Paths = Paths()
+    vinted: VintedCfg = VintedCfg()
+    intake: IntakeCfg = IntakeCfg()
+    llm: LlmCfg = LlmCfg()
+    prepare: PrepareCfg = PrepareCfg()
+    pricing: PricingCfg = PricingCfg()
+    publish: PublishCfg = PublishCfg()
+    collect: CollectCfg = CollectCfg()
+    lab: LabCfg = LabCfg()
+    booster: BoosterCfg = BoosterCfg()
+    stock: StockCfg = StockCfg()
+
+
+class Secrets(BaseModel):
+    """Values that never go in config.yaml nor in logs."""
+
+    database_url: str = ""
+    llm_base_url: str = "https://api.deepseek.com"
+    llm_api_key: str = ""
+    llm_model: str = "deepseek-flash"
+    vinted_session_file: str = ""
+    core_api_token: str = ""
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+
+    def __repr__(self) -> str:  # never print secrets by accident
+        return "Secrets(<hidden>)"
+
+    __str__ = __repr__
+
+
+def load_dotenv(path: Path) -> None:
+    """Minimal .env reader: KEY=VALUE lines, existing environment wins."""
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip("'\""))
+
+
+def load_settings(path: Path | None = None) -> Settings:
+    path = path or Path(os.environ.get("AUTOLISTER_CONFIG", "config.yaml"))
+    if not path.is_file():
+        return Settings()
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return Settings.model_validate(data)
+
+
+def load_secrets() -> Secrets:
+    load_dotenv(Path(os.environ.get("AUTOLISTER_ENV", ".env")))
+    return Secrets(**{k: os.environ[k.upper()] for k in Secrets.model_fields if k.upper() in os.environ})
+
+
+@lru_cache
+def settings() -> Settings:
+    return load_settings()
+
+
+@lru_cache
+def secrets() -> Secrets:
+    return load_secrets()

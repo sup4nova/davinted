@@ -1,0 +1,22 @@
+# secrets and local state
+.env
+config.yaml
+data/
+inbox/
+done/
+refs/
+*.session.json
+
+# python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# node
+node_modules/
+dist/
+
+# os
+.DS_Store

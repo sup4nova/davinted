@@ -1,0 +1,148 @@
+"""Command line. Phase 1: migrate, intake, status, contact-sheet.
+
+Later phases add prepare, review, publish, learn and session check.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+import time
+from pathlib import Path
+
+from .config import load_settings, secrets
+
+
+class JsonFormatter(logging.Formatter):
+    def format(self, r: logging.LogRecord) -> str:
+        out = {"ts": self.formatTime(r, "%Y-%m-%dT%H:%M:%S%z"), "level": r.levelname, "logger": r.name,
+               "msg": r.getMessage()}
+        data = getattr(r, "data", None)
+        if isinstance(data, dict):
+            out.update(data)
+        if r.exc_info:
+            out["exc"] = self.formatException(r.exc_info)
+        return json.dumps(out, ensure_ascii=False)
+
+
+def _logging(verbose: bool) -> None:
+    h = logging.StreamHandler(sys.stdout)
+    h.setFormatter(JsonFormatter())
+    logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO, handlers=[h], force=True)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+
+
+def _llm_factory(cfg):
+    from .db import session
+    from .llm.client import LlmClient
+    from .llm.usage import recorder, spent_today
+
+    sec = secrets()
+    if not sec.llm_api_key:
+        return lambda _batch_id: None
+
+    def make(batch_id):
+        return LlmClient(sec, cfg.llm, spent_today=spent_today(session, cfg.timezone),
+                         record=recorder(session, batch_id=batch_id))
+
+    return make
+
+
+def cmd_migrate(args, cfg) -> int:
+    from .db import migrate
+
+    applied = migrate()
+    print(json.dumps({"applied": applied}))
+    return 0
+
+
+def cmd_intake(args, cfg) -> int:
+    from .workers.intake import Intake
+
+    intake = Intake(cfg, llm_for=_llm_factory(cfg))
+    log = logging.getLogger("intake")
+    while True:
+        for r in intake.scan_once():
+            if r.outcome.startswith("waiting") and not args.verbose:
+                continue
+            log.info("folder", extra={"data": {"folder": r.folder, "mode": r.mode, "outcome": r.outcome,
+                                               "items": r.items}})
+        if not args.watch:
+            return 0
+        time.sleep(cfg.intake.scan_every_s)
+
+
+def cmd_status(args, cfg) -> int:
+    from sqlalchemy import text
+
+    from .db import session
+
+    with session() as s:
+        states = dict(s.execute(text("SELECT state, count(*) FROM items GROUP BY state ORDER BY state")).all())
+        spent = s.execute(text(
+            "SELECT function, count(*), coalesce(sum(input_tokens),0), coalesce(sum(output_tokens),0), "
+            "coalesce(sum(cost_eur),0) FROM llm_usage "
+            "WHERE ts >= (date_trunc('day', now() AT TIME ZONE :tz) AT TIME ZONE :tz) GROUP BY function"),
+            {"tz": cfg.timezone}).all()
+        review = s.execute(text(
+            "SELECT id, label, state, review_reasons, questions FROM items "
+            "WHERE state = 'NEEDS_REVIEW' OR jsonb_array_length(questions) > 0 ORDER BY id LIMIT 50")).all()
+    out = {
+        "items_by_state": states,
+        "llm_today": {f: {"calls": c, "input_tokens": i, "output_tokens": o, "eur": float(e)} for f, c, i, o, e in spent},
+        "llm_budget_eur": cfg.llm.daily_budget_eur,
+        "attention": [{"id": i, "label": label, "state": st, "reasons": r, "questions": q}
+                      for i, label, st, r, q in review],
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_contact_sheet(args, cfg) -> int:
+    """Numbered sheets of any folder, without database or LLM: to check what the model will see."""
+    from .intake.contact_sheet import plan_sheets, render_sheet
+    from .intake.derive import derive
+    from .intake.manifest import capture_order, scan_folder
+
+    scan = scan_folder(Path(args.folder))
+    tmp = Path(args.out) / "derived"
+    good = capture_order([r for r in scan.photos if r.readable])
+    small = [derive(r, tmp, upload_max_px=cfg.intake.upload_max_px, llm_max_px=cfg.intake.llm_max_px,
+                    llm_quality=cfg.intake.llm_jpeg_quality)[1] for r in good]
+    for k, rng in enumerate(plan_sheets([r.taken_at for r in good], cfg.intake.contact_sheet_size), 1):
+        dest = Path(args.out) / f"sheet-{k}.jpg"
+        render_sheet([small[i] for i in rng]).save(dest, quality=85)
+        print(json.dumps({"sheet": str(dest), "photos": {i - rng.start + 1: good[i].path.name for i in rng}},
+                         ensure_ascii=False))
+    for r in scan.photos:
+        if not r.readable:
+            print(json.dumps({"unreadable": r.path.name, "error": r.error}, ensure_ascii=False))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="autolister")
+    p.add_argument("-v", "--verbose", action="store_true")
+    p.add_argument("--config", type=Path, help="config.yaml (default: $AUTOLISTER_CONFIG or ./config.yaml)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("migrate", help="apply db/migrations").set_defaults(fn=cmd_migrate)
+    a = sub.add_parser("intake", help="take stable inbox folders")
+    a.add_argument("--watch", action="store_true", help="keep scanning every intake.scan_every_s")
+    a.set_defaults(fn=cmd_intake)
+    sub.add_parser("status", help="items by state, LLM spend today, items waiting for review").set_defaults(fn=cmd_status)
+    c = sub.add_parser("contact-sheet", help="render numbered sheets of a folder (no DB, no LLM)")
+    c.add_argument("folder")
+    c.add_argument("--out", default="./data/sheets-preview")
+    c.set_defaults(fn=cmd_contact_sheet)
+    args = p.parse_args(argv)
+    _logging(args.verbose)
+    cfg = load_settings(args.config)
+    if getattr(args, "out", None):
+        Path(args.out).mkdir(parents=True, exist_ok=True)
+    return args.fn(args, cfg)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

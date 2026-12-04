@@ -1,0 +1,19 @@
+# Development database only. The full stack (core, studio, caddy) comes in phase 9.
+# docker compose -f deploy/compose.dev.yml up -d
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: autolister
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-devpass}
+      POSTGRES_DB: autolister
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - pgdata-dev:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U autolister"]
+      interval: 5s
+      retries: 10
+volumes:
+  pgdata-dev:

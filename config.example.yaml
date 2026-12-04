@@ -1,0 +1,63 @@
+# Copy to config.yaml. Every value here is a default; remove a key to keep the default.
+
+timezone: Europe/Paris   # defines "today" for quotas, budgets and active hours
+
+paths:
+  inbox: ./inbox          # /inbox in Docker
+  done: ./done            # /done in Docker
+  data: ./data            # /data in Docker: derived photos, session, logs, learnings, backups
+
+vinted:
+  domain: fr
+
+intake:
+  bulk_prefix: vrac       # a subfolder of the inbox named vrac* is a pile of photos for several items
+  stable_seconds: 20      # a folder is taken once nothing in it changed for this long
+  scan_every_s: 30
+  upload_max_px: 1600     # long side of the photo sent to Vinted (EXIF/GPS removed)
+  llm_max_px: 512         # long side of the photo the LLM sees
+  llm_jpeg_quality: 70
+  contact_sheet_size: 24  # thumbnails per contact sheet in bulk mode (one LLM call per sheet)
+
+llm:
+  price_eur_per_mtok:     # used to turn token counts into euros; check your provider's prices
+    input: 0.27
+    cached_input: 0.07
+    output: 1.10
+  daily_budget_eur: 1.0   # preparation pauses once today's LLM spend reaches this
+  timeout_s: 90
+
+prepare:
+  min_confidence: 0.6
+  learnings_max: 15
+  keyword_hints_max: 8
+
+pricing:
+  discount_pct: 0         # off the midpoint of Vinted's recommendation
+  rounding: 1             # euros
+
+publish:
+  mode: draft             # draft | publish
+  daily_quota: 100
+  active_hours: "09:00-21:00"
+  delay_min_s: 240
+  delay_max_s: 600
+  max_consecutive_errors: 3
+
+collect:
+  own_every_h: 3
+  market_every_h: 12
+  market_pages: 2
+  retention_days: 90
+
+lab:
+  min_sample: 30
+
+booster:
+  stale_days: 10
+  drop_pct: 10
+  relist_after_days: 30
+  relist_daily_max: 5
+
+stock:
+  locations: [bac-1, bac-2, etagere-1]

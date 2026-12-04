@@ -1,0 +1,35 @@
+[project]
+name = "autolister"
+version = "0.1.0"
+description = "Turns a folder of photos into Vinted listings. The only component that talks to Vinted."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "pydantic>=2.9",
+    "pyyaml>=6",
+    "sqlalchemy>=2.0.36",
+    "psycopg[binary]>=3.2",
+    "pillow>=11",
+    "pillow-heif>=0.20",
+    "openai>=1.60",
+]
+
+[project.scripts]
+autolister = "autolister.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.8"]
+
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/autolister"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
