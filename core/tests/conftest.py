@@ -105,7 +105,7 @@ def db(db_engine):
     from sqlalchemy.orm import sessionmaker
 
     with db_engine.begin() as c:
-        c.execute(text("TRUNCATE booster_actions, expenses, item_snapshots, publish_attempts, market_price_history, market_listings, market_queries, keywords, experiments, decision_trace, llm_usage, events, photos, items, intake_batches RESTART IDENTITY"))
+        c.execute(text("TRUNCATE purchases, price_watches, sourcing_seen, seller_lists, monitors, booster_actions, expenses, item_snapshots, publish_attempts, market_price_history, market_listings, market_queries, keywords, experiments, decision_trace, llm_usage, events, photos, items, intake_batches RESTART IDENTITY"))
     factory = sessionmaker(db_engine, expire_on_commit=False)
 
     @contextmanager

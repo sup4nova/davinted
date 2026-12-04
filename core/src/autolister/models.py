@@ -252,3 +252,78 @@ class Expense(Base):
     amount: Mapped[Decimal] = mapped_column(Numeric(10, 2))
     item_id: Mapped[int | None] = mapped_column(ForeignKey("items.id"))
     note: Mapped[str | None] = mapped_column(Text)
+
+
+class Monitor(Base):
+    __tablename__ = "monitors"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    name: Mapped[str] = mapped_column(Text)
+    url: Mapped[str | None] = mapped_column(Text)
+    filters: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    local_rules: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    interval_s: Mapped[int | None] = mapped_column(Integer)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    paused_reason: Mapped[str | None] = mapped_column(Text)
+    last_run_at: Mapped[datetime | None] = mapped_column(TS)
+    created_at: Mapped[datetime] = mapped_column(TS, server_default=func.now())
+
+
+class SellerList(Base):
+    __tablename__ = "seller_lists"
+    seller_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    kind: Mapped[str] = mapped_column(Text)
+    reason: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(TS, server_default=func.now())
+
+
+class SourcingSeen(Base):
+    __tablename__ = "sourcing_seen"
+    vinted_item_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    monitor_id: Mapped[int | None] = mapped_column(ForeignKey("monitors.id"))
+    first_seen_at: Mapped[datetime] = mapped_column(TS, server_default=func.now())
+    published_at: Mapped[datetime | None] = mapped_column(TS)
+    title: Mapped[str] = mapped_column(Text)
+    brand: Mapped[str | None] = mapped_column(Text)
+    size: Mapped[str | None] = mapped_column(Text)
+    condition: Mapped[str | None] = mapped_column(Text)
+    price: Mapped[Decimal | None] = mapped_column(Numeric(10, 2))
+    total_price: Mapped[Decimal | None] = mapped_column(Numeric(10, 2))
+    seller_id: Mapped[int | None] = mapped_column(BigInteger)
+    url: Mapped[str | None] = mapped_column(Text)
+    photo: Mapped[str | None] = mapped_column(Text)
+    score: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    status: Mapped[str] = mapped_column(Text, default="new")
+    alerted_at: Mapped[datetime | None] = mapped_column(TS)
+
+
+class PriceWatch(Base):
+    __tablename__ = "price_watches"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    vinted_item_id: Mapped[int] = mapped_column(BigInteger, unique=True)
+    title: Mapped[str | None] = mapped_column(Text)
+    url: Mapped[str | None] = mapped_column(Text)
+    last_price: Mapped[Decimal | None] = mapped_column(Numeric(10, 2))
+    alert_below: Mapped[Decimal | None] = mapped_column(Numeric(10, 2))
+    status: Mapped[str] = mapped_column(Text, default="active")
+    last_checked_at: Mapped[datetime | None] = mapped_column(TS)
+    created_at: Mapped[datetime] = mapped_column(TS, server_default=func.now())
+
+
+class Purchase(Base):
+    __tablename__ = "purchases"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    vinted_item_id: Mapped[int] = mapped_column(BigInteger)
+    title: Mapped[str | None] = mapped_column(Text)
+    mode: Mapped[str] = mapped_column(Text)
+    state: Mapped[str] = mapped_column(Text, default="PREPARED")
+    quoted_total: Mapped[Decimal | None] = mapped_column(Numeric(10, 2))
+    confirmed_total: Mapped[Decimal | None] = mapped_column(Numeric(10, 2))
+    vinted_purchase_id: Mapped[str | None] = mapped_column(Text)
+    checkout_url: Mapped[str | None] = mapped_column(Text)
+    est_resale: Mapped[Decimal | None] = mapped_column(Numeric(10, 2))
+    est_margin: Mapped[Decimal | None] = mapped_column(Numeric(10, 2))
+    monitor_id: Mapped[int | None] = mapped_column(ForeignKey("monitors.id"))
+    item_id: Mapped[int | None] = mapped_column(ForeignKey("items.id"))
+    note: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(TS, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(TS, server_default=func.now())

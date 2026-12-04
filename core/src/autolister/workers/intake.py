@@ -197,6 +197,8 @@ class Intake:
                 s.add(self._photo_row(r, batch.id, derived, item_id=item.id, position=last + 1 + i,
                                       exclude=None if is_open else f"ajoutée après passage en {item.state} : à traiter à la main"))
             changes.append(f"{len(fresh)} photo(s) ajoutée(s)")
+            if item.state == State.DETECTED.value:  # an item waiting for its photos (bought, not yet shot)
+                transition(s, item, State.GROUPED)
         if scan.notes_text != item.notes_raw:
             if is_open:
                 item.notes_raw, item.notes = scan.notes_text, notes.model_dump(mode="json")

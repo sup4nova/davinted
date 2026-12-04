@@ -135,6 +135,33 @@ class BoosterCfg(_Section):
     daily_max_actions: int = Field(30, ge=0)
 
 
+class SourcingCfg(_Section):
+    monitor_interval_s: int = Field(90, ge=10)
+    jitter: float = Field(0.3, ge=0, lt=1)
+    anon_max_req_per_min: int = Field(20, ge=1)
+    monitor_hours: str = "07:00-23:00"
+    min_comps: int = Field(8, ge=1)
+    handling_cost_eur: float = Field(1.0, ge=0)
+    resale_commission_pct: float = Field(0, ge=0, lt=100)   # Vinted charges the buyer, not the seller
+    protection_pct: float = Field(5, ge=0)                  # estimate only; the quote from Vinted wins
+    protection_fixed_eur: float = Field(0.70, ge=0)
+    weights: dict[str, float] = {"margin": 0.4, "roi": 0.25, "speed": 0.15, "confidence": 0.2}
+    margin_target_eur: float = Field(15, gt=0)              # margin that earns the full margin score
+    roi_target: float = Field(1.0, gt=0)                    # 100 % return earns the full roi score
+    instant_alert_score: float = Field(0.6, ge=0, le=1)
+    digest_every_min: int = Field(30, ge=1)
+    quiet_hours: str = "23:00-07:00"
+    purchase_mode: Literal["native_link", "assisted"] = "native_link"
+    max_item_price_eur: float = Field(40, gt=0)
+    daily_spend_cap_eur: float = Field(100, ge=0)
+    max_purchases_per_day: int = Field(5, ge=0)
+    account_action_min_interval_s: int = Field(5, ge=1)
+    daily_actions_max: int = Field(100, ge=0)
+    price_watch_every_h: float = Field(6, gt=0)
+    ai_check_threshold: float = Field(0.7, ge=0, le=1)
+    ai_checks_daily_max: int = Field(50, ge=0)
+
+
 class StockCfg(_Section):
     locations: list[str] = []
 
@@ -151,6 +178,7 @@ class Settings(_Section):
     collect: CollectCfg = CollectCfg()
     lab: LabCfg = LabCfg()
     booster: BoosterCfg = BoosterCfg()
+    sourcing: SourcingCfg = SourcingCfg()
     stock: StockCfg = StockCfg()
 
 

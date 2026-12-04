@@ -49,9 +49,19 @@ class VintedApi(Protocol):
 
     # -- market watch --
     def search_listings(self, *, text: str = "", catalog_id: int | None = None, brand_id: int | None = None,
-                        price_from: float | None = None, price_to: float | None = None,
-                        pages: int = 1) -> list[dict[str, Any]]: ...
+                        catalog_ids: list[int] | None = None, brand_ids: list[int] | None = None,
+                        size_ids: list[int] | None = None, color_ids: list[int] | None = None,
+                        conditions: list[int] | None = None, price_from: float | None = None,
+                        price_to: float | None = None, pages: int = 1) -> list[dict[str, Any]]: ...
     def listing_exists(self, vinted_id: int) -> bool: ...
+
+    # -- sourcing: actions on the account (a human decided each one) --
+    def listing_detail(self, vinted_id: int) -> dict[str, Any]: ...
+    def set_favourite(self, vinted_id: int, on: bool) -> None: ...
+    def offer_constraints(self, vinted_id: int, price: float) -> dict[str, Any]: ...
+    def send_offer(self, vinted_id: int, price: float) -> None: ...
+    def checkout_prepare(self, vinted_id: int) -> dict[str, Any]: ...  # {purchase_id, total, checkout_url, ready, problems}
+    def checkout_pay(self, purchase_id: str, confirmed_total: str) -> dict[str, Any]: ...  # {status, reason, checkout_url}
 
 
 def flat_options(opts: Any) -> list[dict[str, Any]]:
@@ -68,6 +78,14 @@ def flat_options(opts: Any) -> list[dict[str, Any]]:
 class RealVinted:
     def __init__(self, client: Any) -> None:
         self.v = client
+        self._codes: dict[str, str] = {}
+
+    @classmethod
+    def anonymous(cls, domain: str = "fr") -> RealVinted:
+        """A client with no account cookies, for the market watch. Never carries the seller session."""
+        from vinted_mcp import Vinted
+
+        return cls(Vinted({}, domain=domain))
 
     @classmethod
     def from_session(cls, session_file: str | None = None) -> RealVinted:
@@ -235,10 +253,14 @@ class RealVinted:
     # -- market watch ------------------------------------------------------------------
 
     def search_listings(self, *, text: str = "", catalog_id: int | None = None, brand_id: int | None = None,
-                        price_from: float | None = None, price_to: float | None = None,
-                        pages: int = 1) -> list[dict[str, Any]]:
-        items = self._call("search", self.v.search_items, text, pages=pages, order="newest_first",
-                           catalog_ids=[catalog_id] if catalog_id else None, brand_ids=[brand_id] if brand_id else None,
+                        catalog_ids: list[int] | None = None, brand_ids: list[int] | None = None,
+                        size_ids: list[int] | None = None, color_ids: list[int] | None = None,
+                        conditions: list[int] | None = None, price_from: float | None = None,
+                        price_to: float | None = None, pages: int = 1) -> list[dict[str, Any]]:
+        cats = catalog_ids or ([catalog_id] if catalog_id else None)
+        brands = brand_ids or ([brand_id] if brand_id else None)
+        items = self._call("search", self.v.search_items, text, pages=pages, order="newest_first", catalog_ids=cats,
+                           brand_ids=brands, size_ids=size_ids, color_ids=color_ids, conditions=conditions,
                            price_from=price_from, price_to=price_to)
         return [i.to_dict() for i in items]
 
@@ -254,3 +276,69 @@ class RealVinted:
                 raise VintedBlocked(f"item {vinted_id}: {exc}"[:200]) from exc
             raise VintedError(f"item {vinted_id}: {exc}"[:200]) from exc
         return True
+
+    # -- sourcing: account actions -----------------------------------------------------
+
+    def listing_detail(self, vinted_id: int) -> dict[str, Any]:
+        """Description, photo count and what the page shows of the seller. Unknown fields stay None."""
+        d = self._call("item", self.v.item, vinted_id)
+        user = d.get("user") or {}
+        photos = d.get("photos") or []
+        return {"description": d.get("description"), "photo_count": len(photos) if photos else None,
+                "seller_id": user.get("id"), "seller_rating": user.get("feedback_reputation"),
+                "seller_reviews": user.get("feedback_count") or user.get("total_items_count"),
+                "seller_country": user.get("country_iso_code") or user.get("country_code"),
+                "seller_created_at": user.get("created_at"), "published_at": d.get("created_at_ts") or d.get("created_at"),
+                "shipping": d.get("shipping_details") or d.get("shipping_price")}
+
+    def set_favourite(self, vinted_id: int, on: bool) -> None:
+        try:
+            r = self.v.set_favorite(vinted_id, on)
+        except Exception as exc:
+            raise UncertainOutcome(f"set_favourite: {type(exc).__name__}") from exc
+        self._ok(r, "set_favourite")
+
+    def offer_constraints(self, vinted_id: int, price: float) -> dict[str, Any]:
+        r = self._ok(self._call("offer_constraints", self.v.offer_constraints, vinted_id, price), "offer_constraints")
+        return r.data if isinstance(r.data, dict) else {}
+
+    def send_offer(self, vinted_id: int, price: float) -> None:
+        try:
+            r = self.v.send_offer(vinted_id, price)
+        except Exception as exc:
+            raise UncertainOutcome(f"send_offer: {type(exc).__name__}") from exc
+        self._ok(r, "send_offer")
+
+    def checkout_prepare(self, vinted_id: int) -> dict[str, Any]:
+        """Quote only. The one-time code stays in memory here; it is never stored nor sent anywhere."""
+        from vinted_mcp import checkout
+
+        try:
+            out = checkout.prepare(self.v, vinted_id)
+        except Exception as exc:
+            raise VintedError(f"checkout_prepare: {type(exc).__name__}: {exc}"[:200]) from exc
+        code = out.pop("confirmation_code", None)
+        if code:
+            self._codes[str(out["purchase_id"])] = code
+        total = out.get("total")
+        amount = total.get("amount") if isinstance(total, dict) else total
+        return {"purchase_id": str(out["purchase_id"]), "total": str(amount) if amount is not None else None,
+                "checkout_url": out.get("checkout_url"), "ready": bool(out.get("ready_to_pay") and code),
+                "problems": out.get("problems") or [], "currency": (total or {}).get("currency") if isinstance(total, dict) else None}
+
+    def checkout_pay(self, purchase_id: str, confirmed_total: str) -> dict[str, Any]:
+        from vinted_mcp import checkout
+        from vinted_mcp.http import UnknownOutcomeError
+
+        code = self._codes.get(str(purchase_id))
+        if not code:
+            raise VintedError("checkout_pay: no prepared checkout in memory; prepare again")
+        try:
+            out = checkout.pay(self.v, purchase_id, code, confirmed_total)
+        except checkout.CheckoutError as exc:  # raised only before any payment request was sent
+            raise VintedError(f"checkout_pay: {exc}"[:200]) from exc
+        except UnknownOutcomeError as exc:
+            raise UncertainOutcome(f"checkout_pay: {exc}"[:200]) from exc
+        finally:
+            self._codes.pop(str(purchase_id), None)  # a code is good for one attempt
+        return {"status": out.get("status"), "reason": out.get("reason"), "checkout_url": out.get("checkout_url")}
