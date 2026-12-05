@@ -1,0 +1,74 @@
+# Full stack. From the repository root:  cp .env.example .env  (fill it)  &&  cp config.example.yaml config.yaml
+#   docker compose -f deploy/compose.yml --env-file .env up -d --build
+# Only Caddy publishes a port. Core is the single component that talks to Vinted (run exactly one worker).
+name: autolister
+
+x-core: &core
+  build: { context: .., dockerfile: deploy/core.Dockerfile }
+  restart: unless-stopped
+  env_file: ../.env
+  environment:
+    DATABASE_URL: postgresql+psycopg://autolister:${POSTGRES_PASSWORD}@postgres:5432/autolister
+    VINTED_SESSION_FILE: /data/session/session.json
+    HOME: /data/home
+  volumes:
+    - ../config.yaml:/app/config.yaml:ro
+    - ${INBOX_DIR:-../inbox}:/inbox
+    - ${DONE_DIR:-../done}:/done
+    - ${DATA_DIR:-../data}:/data
+  depends_on:
+    postgres: { condition: service_healthy }
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: autolister
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: autolister
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U autolister"]
+      interval: 5s
+      retries: 10
+
+  migrate:
+    <<: *core
+    restart: "no"
+    command: ["autolister", "migrate"]
+
+  core-api:
+    <<: *core
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  core-worker:
+    <<: *core
+    command: ["autolister", "worker"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  studio:
+    build: { context: .., dockerfile: deploy/studio.Dockerfile }
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+psycopg://autolister:${POSTGRES_PASSWORD}@postgres:5432/autolister
+      CORE_URL: http://core-api:8100
+      CORE_API_TOKEN: ${CORE_API_TOKEN:?set CORE_API_TOKEN in .env}
+      DATA_DIR: /data
+    volumes: ["${DATA_DIR:-../data}:/data:ro"]
+    depends_on: [core-api]
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports: ["${STUDIO_BIND:-127.0.0.1}:${STUDIO_PORT:-8080}:80"]
+    environment:
+      STUDIO_USER: ${STUDIO_USER:-admin}
+      STUDIO_PASSWORD_HASH: ${STUDIO_PASSWORD_HASH:?set STUDIO_PASSWORD_HASH in .env}
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro"]
+    depends_on: [studio]
+
+volumes:
+  pgdata:
