@@ -86,15 +86,21 @@ class Publisher:
                 return RemoteCheck(Remote.FOUND, it["id"], is_draft=it["is_draft"])
         return RemoteCheck(Remote.ABSENT)
 
+    def recover(self) -> list[str]:
+        """Rewind items a crash left mid-step; PUBLISHING ones are checked against Vinted first."""
+        with self.session() as s:
+            notes = recover_stale(s, self.check_remote)
+        for note in notes:
+            log.info("recovered", extra={"data": {"note": note}})
+        return notes
+
     # -- run -------------------------------------------------------------------------------
 
     def run(self, limit: int, *, dry_run: bool = False, mode: str | None = None) -> list[PublishResult]:
         mode = mode or self.cfg.publish.mode
         results: list[PublishResult] = []
         if not dry_run:
-            with self.session() as s:
-                for note in recover_stale(s, self.check_remote):
-                    log.info("recovered", extra={"data": {"note": note}})
+            self.recover()
             now = self.now()
             start, end = self.cfg.publish.window()
             if not in_window(now, start, end):

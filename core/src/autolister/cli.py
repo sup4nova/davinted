@@ -1,6 +1,5 @@
-"""Command line. migrate, intake, status, contact-sheet, prepare, learn, session check.
-
-Later phases add review and publish.
+"""Command line. migrate, intake, status, contact-sheet, prepare, publish, collect, keywords, booster, sourcing,
+learn, session check, serve (API) and worker (the single process that talks to Vinted).
 """
 
 from __future__ import annotations
@@ -157,6 +156,114 @@ def cmd_session_check(args, cfg) -> int:
     return code
 
 
+def _notifier():
+    from .sourcing.alerts import ConsoleNotifier, TelegramNotifier
+
+    sec = secrets()
+    if sec.telegram_bot_token and sec.telegram_chat_id:
+        tg = TelegramNotifier(sec.telegram_bot_token, sec.telegram_chat_id)
+        return tg, tg
+    return ConsoleNotifier(), None
+
+
+def cmd_publish(args, cfg) -> int:
+    from .workers.publish import Publisher
+
+    pub = Publisher(cfg, _vinted(cfg))
+    res = pub.run(args.limit, dry_run=args.dry_run, mode=args.mode)
+    for r in res:
+        logging.getLogger("publish").info("item", extra={"data": {"item": r.item_id, "label": r.label, "outcome": r.outcome,
+                                                                    "detail": r.detail, **({"fields": str(r.fields)} if r.fields else {})}})
+    if not res:
+        print(json.dumps({"published": 0, "note": "no APPROVED item"}))
+    return 1 if any(r.outcome in ("failed", "blocked", "uncertain") for r in res) else 0
+
+
+def cmd_collect(args, cfg) -> int:
+    from .db import session
+    from .workers import collect
+
+    if args.what == "own":
+        print(json.dumps(collect.collect_own(_vinted(cfg))))
+    else:
+        from .vinted.api import RealVinted
+        api = RealVinted.anonymous(cfg.vinted.domain)
+        print(json.dumps({**collect.collect_market(api, cfg, session=session), **collect.check_gone(api, cfg, session=session)}))
+    return 0
+
+
+def cmd_keywords(args, cfg) -> int:
+    from . import keywords
+
+    print(json.dumps({"keywords": keywords.refresh()}))
+    return 0
+
+
+def cmd_booster(args, cfg) -> int:
+    from .workers import booster
+
+    api = _vinted(cfg)
+    if args.what == "propose":
+        made = booster.propose_all(cfg, api)
+        print(json.dumps([{"item": m.item_id, "kind": m.kind, "params": m.params, "reason": m.reason} for m in made],
+                         ensure_ascii=False, indent=2))
+    else:
+        for r in booster.execute_approved(cfg, api):
+            print(json.dumps(r.__dict__, ensure_ascii=False))
+    return 0
+
+
+def cmd_sourcing(args, cfg) -> int:
+    from .sourcing.url import BadSearchUrl, parse_search_url
+
+    if args.what == "parse-url":
+        try:
+            p = parse_search_url(args.url)
+        except BadSearchUrl as exc:
+            print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+            return 1
+        print(json.dumps({"filters": p.filters, "ignored": p.ignored, "summary": p.summary()}, ensure_ascii=False, indent=2))
+        return 0
+    from .sourcing.runner import Sourcing
+    from .vinted.api import RealVinted
+
+    notifier, _ = _notifier()
+    rep, _cards = Sourcing(cfg, RealVinted.anonymous(cfg.vinted.domain), notifier=notifier).run_once(dry_run=args.dry_run)
+    print(json.dumps(rep.__dict__, ensure_ascii=False))
+    return 1 if rep.paused else 0
+
+
+def cmd_serve(args, cfg) -> int:
+    import uvicorn
+
+    from .api import create_app
+
+    uvicorn.run(create_app(cfg, secrets().core_api_token), host=args.host, port=args.port, log_level="warning")
+    return 0
+
+
+def cmd_worker(args, cfg) -> int:
+    from .vinted.api import RealVinted
+    from .workers.daemon import Deps, Worker, loop
+
+    notifier, telegram = _notifier()
+    lazy: dict[str, object] = {}
+
+    def account():
+        if "a" not in lazy:
+            lazy["a"] = _vinted(cfg)
+        return lazy["a"]
+
+    def anon():
+        if "n" not in lazy:
+            lazy["n"] = RealVinted.anonymous(cfg.vinted.domain)
+        return lazy["n"]
+
+    deps = Deps(account=account, anon=anon, llm_for=_llm_factory(cfg), notifier=notifier, telegram=telegram)
+    loop(Worker(cfg, deps))
+    return 0
+
+
 def cmd_contact_sheet(args, cfg) -> int:
     """Numbered sheets of any folder, without database or LLM: to check what the model will see."""
     from .intake.contact_sheet import plan_sheets, render_sheet
@@ -198,6 +305,29 @@ def main(argv: list[str] | None = None) -> int:
     ck = se_sub.add_parser("check", help="is the session usable? (--online: one authenticated read)")
     ck.add_argument("--online", action="store_true")
     ck.set_defaults(fn=cmd_session_check)
+    pu = sub.add_parser("publish", help="publish APPROVED items (draft by default); --dry-run shows what would be sent")
+    pu.add_argument("--limit", type=int, default=1)
+    pu.add_argument("--dry-run", action="store_true")
+    pu.add_argument("--mode", choices=["draft", "publish"])
+    pu.set_defaults(fn=cmd_publish)
+    co = sub.add_parser("collect", help="read my listings (own) or the market watch queries (market)")
+    co.add_argument("what", choices=["own", "market"])
+    co.set_defaults(fn=cmd_collect)
+    sub.add_parser("keywords", help="recompute keyword scores from the market watch").set_defaults(fn=cmd_keywords)
+    bo = sub.add_parser("booster", help="propose actions for stale listings, or run the approved ones")
+    bo.add_argument("what", choices=["propose", "run"])
+    bo.set_defaults(fn=cmd_booster)
+    so = sub.add_parser("sourcing", help="deal watch: run one cycle (--dry-run prints cards) or parse a search URL")
+    so.add_argument("what", choices=["run", "parse-url"])
+    so.add_argument("url", nargs="?")
+    so.add_argument("--once", action="store_true", help="one cycle (the default; the worker loops)")
+    so.add_argument("--dry-run", action="store_true")
+    so.set_defaults(fn=cmd_sourcing)
+    sv = sub.add_parser("serve", help="Core HTTP API for the Studio (needs CORE_API_TOKEN)")
+    sv.add_argument("--host", default="127.0.0.1")
+    sv.add_argument("--port", type=int, default=8100)
+    sv.set_defaults(fn=cmd_serve)
+    sub.add_parser("worker", help="the one process that talks to Vinted: jobs and scheduled tasks").set_defaults(fn=cmd_worker)
     c = sub.add_parser("contact-sheet", help="render numbered sheets of a folder (no DB, no LLM)")
     c.add_argument("folder")
     c.add_argument("--out", default="./data/sheets-preview")

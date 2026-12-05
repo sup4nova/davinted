@@ -11,6 +11,8 @@ dependencies = [
     "pillow>=11",
     "pillow-heif>=0.20",
     "openai>=1.60",
+    "fastapi>=0.115,<0.125",
+    "uvicorn>=0.32",
     "vinted-mcp @ git+https://github.com/figurophobia/vinted-mcp@95233e4",
 ]
 
@@ -21,7 +23,7 @@ allow-direct-references = true
 autolister = "autolister.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.8"]
+dev = ["pytest>=8", "ruff>=0.8", "httpx>=0.27"]
 
 [build-system]
 requires = ["hatchling>=1.26"]
