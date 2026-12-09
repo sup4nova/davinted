@@ -19,9 +19,9 @@ from autolister.models import (
     MarketPrice,
     MarketQuery,
 )
-from autolister.vinted.api import UncertainOutcome, VintedBlocked
+from autolister.vinted.api import UncertainOutcome, VintedBlocked, VintedError
 from autolister.workers import booster
-from autolister.workers.collect import check_gone, collect_market, collect_own
+from autolister.workers.collect import check_gone, collect_market, collect_own, fetch_details
 
 T0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
 
@@ -31,8 +31,9 @@ def days(n):
 
 
 class Api:
-    def __init__(self, listings=None, search=None, exists=None, likers=None, raises=None):
+    def __init__(self, listings=None, search=None, exists=None, likers=None, raises=None, details=None):
         self.listings, self.search, self.exists_map, self.liker_rows = listings or [], search or [], exists or {}, likers or []
+        self.details = details or {}
         self.calls, self.raises = [], list(raises or [])
 
     def _maybe(self):
@@ -53,6 +54,13 @@ class Api:
 
     def likers(self, vid):
         return self.liker_rows
+
+    def listing_detail(self, vid):
+        self.calls.append(("detail", vid))
+        d = self.details.get(vid, {})
+        if isinstance(d, Exception):
+            raise d
+        return d
 
     def set_price(self, vid, price):
         self._maybe()
@@ -123,6 +131,51 @@ def test_gone_check_is_bounded_and_keeps_online_listings(db, cfg):
     assert check_gone(api, cfg, session=db, now=days(10)) == {"checked": 1, "gone": 0}  # oldest first, still online
     with db() as s:
         assert s.get(MarketListing, 1).last_seen_at == days(10) and s.get(MarketListing, 1).gone_at is None
+
+
+def _listings(db, *ids, **over):
+    with db() as s:
+        for i in ids:
+            s.add(MarketListing(vinted_item_id=i, title=f"t{i}", first_seen_at=days(i), last_seen_at=days(i), **over))
+
+
+def test_fetch_details_stores_description_photos_and_publication_date(db, cfg):
+    _listings(db, 1)
+    api = Api(details={1: {"description": "  Jean bleu, un petit accroc au genou.  ", "photo_count": 6, "seller_id": 77,
+                           "published_at": 1_780_000_000}})
+    assert fetch_details(api, cfg, session=db, now=days(9)) == {"details": 1, "details_empty": 0}
+    with db() as s:
+        row = s.get(MarketListing, 1)
+        assert row.description == "Jean bleu, un petit accroc au genou." and row.photo_count == 6
+        assert row.seller_id == 77 and row.details_at == days(9)
+        assert row.published_at == datetime.fromtimestamp(1_780_000_000, UTC)
+    assert fetch_details(api, cfg, session=db, now=days(10))["details"] == 0  # read once, never asked again
+    assert [c for c in api.calls if c[0] == "detail"] == [("detail", 1)]
+
+
+def test_fetch_details_is_bounded_newest_first_and_skips_gone(db, cfg):
+    cfg.collect.detail_fetches_per_run = 2
+    _listings(db, 1, 2, 3)
+    _listings(db, 4, gone_at=days(5))
+    api = Api(details={i: {"description": f"d{i}"} for i in (1, 2, 3, 4)})
+    assert fetch_details(api, cfg, session=db, now=days(9))["details"] == 2
+    assert [c[1] for c in api.calls if c[0] == "detail"] == [3, 2]
+    cfg.collect.detail_fetches_per_run = 0
+    assert fetch_details(api, cfg, session=db, now=days(9)) == {"details": 0, "details_empty": 0}
+
+
+def test_fetch_details_unreadable_page_is_marked_and_blocked_run_stops(db, cfg):
+    _listings(db, 1, 2, 3)
+    api = Api(details={3: VintedError("item 3: HTTP 404"), 2: {"description": ""}, 1: VintedBlocked("429")})
+    try:
+        fetch_details(api, cfg, session=db, now=days(9))
+        raise AssertionError("a Vinted refusal must reach the caller")
+    except VintedBlocked:
+        pass
+    with db() as s:
+        assert s.get(MarketListing, 3).details_at == days(9) and s.get(MarketListing, 3).description is None
+        assert s.get(MarketListing, 2).details_at == days(9) and s.get(MarketListing, 2).description is None  # empty text -> None
+        assert s.get(MarketListing, 1).details_at is None  # refused: will be retried later
 
 
 def test_keywords_scores_and_hints(db):

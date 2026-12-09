@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 from autolister import services
 from autolister.api import create_app
-from autolister.models import BoosterAction, DecisionTrace, Item, Job, SellerList
+from autolister.models import BoosterAction, DecisionTrace, Event, IntakeBatch, Item, Job, Photo, SellerList
 from autolister.vinted.api import VintedBlocked
 from autolister.workers import jobs
 from autolister.workers.daemon import Deps, Worker
@@ -255,3 +255,78 @@ def test_a_refusal_pauses_that_task_only_and_never_retries(db, cfg):
     assert anon.calls == 1  # monitors stay paused until a human resumes them
     with db() as s:
         assert s.scalars(select(Monitor)).one().paused_reason
+
+
+def _photos(db, item_id, *names):
+    with db() as s:
+        b = s.scalars(select(IntakeBatch)).first() or IntakeBatch(source_path="x", mode="bulk", signature="s")
+        s.add(b)
+        s.flush()
+        for pos, n in enumerate(names):
+            s.add(Photo(id=f"ph_{n}", sha256=n.ljust(64, "0"), batch_id=b.id, item_id=item_id, position=pos, original_path=n))
+
+
+def _order(db, item_id):
+    with db() as s:
+        return [p.original_path for p in s.scalars(select(Photo).where(Photo.item_id == item_id).order_by(Photo.position))]
+
+
+def test_merge_puts_worn_photos_first_and_keeps_the_history(db):
+    flat = make_item(db, state="GROUPED", label="veste à plat")
+    worn = make_item(db, state="NEEDS_REVIEW", label="veste portée", review_reasons=["L'IA hésite : ..."])
+    _photos(db, flat, "flat1", "flat2")
+    _photos(db, worn, "worn1")
+    out = services.merge_items(flat, [worn], first=True, session=db)
+    assert out == {"id": flat, "photos": 3, "merged": [worn]}
+    assert _order(db, flat) == ["worn1", "flat1", "flat2"] and _order(db, worn) == []
+    assert get(db, worn).state == "REJECTED" and get(db, flat).state == "GROUPED" and get(db, flat).review_reasons == []
+    with db() as s:
+        kinds = {(e.item_id, e.kind) for e in s.scalars(select(Event))}
+    assert (worn, "merge") in kinds and (flat, "merge") in kinds
+
+
+def test_merge_appends_by_default_and_refuses_what_it_cannot_do(db):
+    a, b = make_item(db, state="GROUPED"), make_item(db, state="GROUPED")
+    _photos(db, a, "a1")
+    _photos(db, b, "b1", "b2")
+    services.merge_items(a, [b], session=db)
+    assert _order(db, a) == ["a1", "b1", "b2"]
+    published = make_item(db, state="PUBLISHED")
+    c = make_item(db, state="GROUPED")
+    for target, sources in ((c, [published]), (published, [c]), (c, [c]), (c, [])):
+        with pytest.raises(services.ServiceError):
+            services.merge_items(target, sources, session=db)
+    with pytest.raises(services.ServiceError):
+        services.merge_items(c, [99999], session=db)
+
+
+def test_rotate_photo_rebuilds_the_derived_copies_and_validates(db, cfg, tmp_path):
+    from PIL import Image
+
+    from autolister.intake.derive import derive
+    from autolister.intake.manifest import inspect
+
+    from .conftest import make_photo
+
+    src = make_photo(tmp_path / "flat.jpg", size=(2400, 1200), gps=False)
+    cfg.intake.look.reframe = False
+    rec = inspect(src)
+    up, small = derive(rec, cfg.paths.derived, upload_max_px=1600, llm_max_px=512, llm_quality=70)
+    item = make_item(db, state="GROUPED")
+    with db() as s:
+        b = IntakeBatch(source_path="x", mode="bulk", signature="s")
+        s.add(b)
+        s.flush()
+        s.add(Photo(id=rec.id, sha256=rec.sha256, batch_id=b.id, item_id=item, position=0, original_path=str(src),
+                    upload_path=str(up), llm_path=str(small)))
+    assert services.rotate_photo(rec.id, 90, cfg, session=db) == {"id": rec.id, "rotation": 90}
+    with Image.open(up) as im:
+        assert im.height > im.width                      # turned: now portrait
+    assert services.rotate_photo(rec.id, 0, cfg, session=db)["rotation"] == 0
+    with Image.open(up) as im:
+        assert im.width > im.height
+    for bad in ((rec.id, 45), ("ph_missing", 90)):
+        with pytest.raises(services.ServiceError):
+            services.rotate_photo(*bad, cfg, session=db)
+    with db() as s:
+        assert s.get(Photo, rec.id).rotation == 0

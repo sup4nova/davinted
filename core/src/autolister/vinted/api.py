@@ -58,6 +58,8 @@ class VintedApi(Protocol):
     # -- sourcing: actions on the account (a human decided each one) --
     def listing_detail(self, vinted_id: int) -> dict[str, Any]: ...
     def set_favourite(self, vinted_id: int, on: bool) -> None: ...
+    def item_likers(self) -> list[dict[str, Any]]: ...   # [{item_id, user_id, login, at}], newest first
+    def message_liker(self, vinted_id: int, user_id: int, text: str) -> None: ...
     def offer_constraints(self, vinted_id: int, price: float) -> dict[str, Any]: ...
     def send_offer(self, vinted_id: int, price: float) -> None: ...
     def checkout_prepare(self, vinted_id: int) -> dict[str, Any]: ...  # {purchase_id, total, checkout_url, ready, problems}
@@ -297,6 +299,17 @@ class RealVinted:
         except Exception as exc:
             raise UncertainOutcome(f"set_favourite: {type(exc).__name__}") from exc
         self._ok(r, "set_favourite")
+
+    def item_likers(self) -> list[dict[str, Any]]:
+        return [{"item_id": int(x["item_id"]), "user_id": int(x["user_id"]), "login": x.get("login"), "at": x.get("at")}
+                for x in self._call("item_likers", self.v.item_likers)]
+
+    def message_liker(self, vinted_id: int, user_id: int, text: str) -> None:
+        try:
+            r = self.v.offer_to_liker(vinted_id, user_id, None, text)
+        except Exception as exc:
+            raise UncertainOutcome(f"message_liker: {type(exc).__name__}") from exc
+        self._ok(r, "message_liker")
 
     def offer_constraints(self, vinted_id: int, price: float) -> dict[str, Any]:
         r = self._ok(self._call("offer_constraints", self.v.offer_constraints, vinted_id, price), "offer_constraints")

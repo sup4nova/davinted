@@ -21,7 +21,7 @@ from ..models import BoosterAction, Item, ScheduleState
 from ..vinted.api import VintedApi, VintedBlocked, VintedError
 from . import jobs
 from .booster import execute_approved, propose_all
-from .collect import check_gone, collect_market, collect_own
+from .collect import check_gone, collect_market, collect_own, fetch_details
 from .intake import Intake
 from .prepare import Prepare
 from .publish import Publisher
@@ -105,6 +105,7 @@ class Worker:
         yield "prepare", self._prepare
         yield "publish", self._publish
         yield "booster_execute", self._booster_execute
+        yield "engage", self._engage
         yield "collect_own", self._collect_own
         yield "collect_market", self._collect_market
         yield "booster_propose", self._booster_propose
@@ -150,6 +151,14 @@ class Worker:
         execute_approved(self.cfg, self.deps.account(), session=self.session)
         return True
 
+    def _engage(self) -> bool:
+        if not self.cfg.engage.enabled or not self._due("engage", self.cfg.engage.every_min * 60) or not self._count("PUBLISHED"):
+            return False
+        self._ran("engage")
+        from .engage import send_like_messages
+
+        return bool(send_like_messages(self.deps.account(), self.cfg, session=self.session, now=self.now()).get("sent"))
+
     def _collect_own(self) -> bool:
         if not self._due("collect_own", self.cfg.collect.own_every_h * 3600):
             return False
@@ -166,6 +175,7 @@ class Worker:
         api = self.deps.anon()
         collect_market(api, self.cfg, session=self.session)
         check_gone(api, self.cfg, session=self.session)
+        fetch_details(api, self.cfg, session=self.session)
         keywords.refresh(session=self.session)
         return True
 
@@ -238,7 +248,8 @@ class Worker:
             return collect_own(self.deps.account(), session=s)
         if kind == "collect_market":
             api = self.deps.anon()
-            return {**collect_market(api, cfg, session=s), **check_gone(api, cfg, session=s)}
+            return {**collect_market(api, cfg, session=s), **check_gone(api, cfg, session=s),
+                    **fetch_details(api, cfg, session=s)}
         if kind == "keywords_refresh":
             from .. import keywords
             return {"keywords": keywords.refresh(session=s)}

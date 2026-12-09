@@ -1,7 +1,8 @@
 """collect: my own listings (views, favourites, sold) and the market (listings, prices, still online?).
 
 Read-only toward Vinted. Only fields useful for decisions are stored: no seller profiles beyond the
-id, no photos of other sellers, no message contents.
+id, no photos of other sellers, no message contents. For other sellers' listings that includes the
+public description, photo count and publication date (one page read each, bounded per run).
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from sqlalchemy import select
 from ..config import Settings
 from ..db import session as db_session
 from ..models import Item, ItemSnapshot, MarketListing, MarketPrice, MarketQuery
-from ..vinted.api import VintedApi
+from ..vinted.api import VintedApi, VintedBlocked, VintedError
 
 log = logging.getLogger("collect")
 
@@ -26,6 +27,19 @@ def _dec(v: Any) -> Decimal | None:
     try:
         return Decimal(str(v)) if v not in (None, "") else None
     except Exception:  # noqa: BLE001
+        return None
+
+
+def _ts(v: Any) -> datetime | None:
+    """A timestamp as Vinted gives it: epoch seconds (int or str) or ISO 8601. None when unreadable."""
+    if v in (None, ""):
+        return None
+    try:
+        if isinstance(v, (int, float)) or str(v).isdigit():
+            return datetime.fromtimestamp(float(v), UTC)
+        d = datetime.fromisoformat(str(v))
+        return d if d.tzinfo else d.replace(tzinfo=UTC)
+    except (ValueError, OverflowError, OSError):
         return None
 
 
@@ -101,3 +115,40 @@ def check_gone(api: VintedApi, cfg: Settings, *, session: Callable = db_session,
                 row.gone_at = now
                 gone += 1
     return {"checked": checked, "gone": gone}
+
+
+def fetch_details(api: VintedApi, cfg: Settings, *, session: Callable = db_session,
+                  now: datetime | None = None) -> dict[str, int]:
+    """Read the page of market listings still online that have no details yet, newest first, a few per run.
+
+    A refusal from Vinted (403/429) stops the run and is raised to the caller. A page that cannot be read
+    is marked as done so it is not asked again; a listing that is gone is left to :func:`check_gone`.
+    """
+    now = now or datetime.now(UTC)
+    limit = cfg.collect.detail_fetches_per_run
+    done = empty = 0
+    if limit <= 0:
+        return {"details": 0, "details_empty": 0}
+    with session() as s:
+        rows = s.scalars(select(MarketListing).where(MarketListing.details_at.is_(None), MarketListing.gone_at.is_(None))
+                         .order_by(MarketListing.first_seen_at.desc()).limit(limit)).all()
+        for row in rows:
+            try:
+                d = api.listing_detail(row.vinted_item_id)
+            except VintedBlocked:
+                s.commit()  # keep what was read before the refusal
+                raise
+            except VintedError as exc:
+                log.info("detail unavailable", extra={"data": {"listing": row.vinted_item_id, "why": str(exc)[:120]}})
+                row.details_at = now
+                empty += 1
+                continue
+            desc = (d.get("description") or "").strip()
+            row.description = desc or None
+            row.photo_count = d.get("photo_count")
+            row.published_at = _ts(d.get("published_at"))
+            if row.seller_id is None and d.get("seller_id") is not None:
+                row.seller_id = int(d["seller_id"])
+            row.details_at = now
+            done += 1
+    return {"details": done, "details_empty": empty}

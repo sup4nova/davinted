@@ -123,7 +123,7 @@ class Intake:
                 continue
             try:
                 out[r.id] = derive(r, self.cfg.paths.derived, upload_max_px=c.upload_max_px,
-                                   llm_max_px=c.llm_max_px, llm_quality=c.llm_jpeg_quality)
+                                   llm_max_px=c.llm_max_px, llm_quality=c.llm_jpeg_quality, look=c.look)
             except (OSError, ValueError) as exc:
                 r.error = f"derive failed: {type(exc).__name__}: {exc}"[:300]
         return out

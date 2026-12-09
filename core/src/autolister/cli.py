@@ -188,7 +188,8 @@ def cmd_collect(args, cfg) -> int:
     else:
         from .vinted.api import RealVinted
         api = RealVinted.anonymous(cfg.vinted.domain)
-        print(json.dumps({**collect.collect_market(api, cfg, session=session), **collect.check_gone(api, cfg, session=session)}))
+        print(json.dumps({**collect.collect_market(api, cfg, session=session), **collect.check_gone(api, cfg, session=session),
+                          **collect.fetch_details(api, cfg, session=session)}))
     return 0
 
 

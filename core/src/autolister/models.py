@@ -6,7 +6,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import ARRAY, BigInteger, Boolean, ForeignKey, Integer, Numeric, String, Text, func
+from sqlalchemy import ARRAY, BigInteger, Boolean, ForeignKey, Integer, Numeric, SmallInteger, String, Text, func
 from sqlalchemy.dialects.postgresql import JSONB, TIMESTAMP
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -96,6 +96,8 @@ class Photo(Base):
     error: Mapped[str | None] = mapped_column(Text)
     excluded: Mapped[bool] = mapped_column(Boolean, default=False)
     exclude_reason: Mapped[str | None] = mapped_column(Text)
+    rotation: Mapped[int] = mapped_column(SmallInteger, default=0, server_default="0")  # clockwise degrees, derived copies only
+    retouch: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list, server_default="[]")  # regions erased on derived copies
     created_at: Mapped[datetime] = mapped_column(TS, server_default=func.now())
 
     item: Mapped[Item | None] = relationship(back_populates="photos")
@@ -196,6 +198,10 @@ class MarketListing(Base):
     views: Mapped[int | None] = mapped_column(Integer)
     seller_id: Mapped[int | None] = mapped_column(BigInteger)
     url: Mapped[str | None] = mapped_column(Text)
+    description: Mapped[str | None] = mapped_column(Text)
+    photo_count: Mapped[int | None] = mapped_column(Integer)
+    published_at: Mapped[datetime | None] = mapped_column(TS)
+    details_at: Mapped[datetime | None] = mapped_column(TS)
 
 
 class MarketPrice(Base):
@@ -339,6 +345,21 @@ class Job(Base):
     created_at: Mapped[datetime] = mapped_column(TS, server_default=func.now())
     started_at: Mapped[datetime | None] = mapped_column(TS)
     finished_at: Mapped[datetime | None] = mapped_column(TS)
+
+
+class LikeMessage(Base):
+    __tablename__ = "like_messages"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    vinted_item_id: Mapped[int] = mapped_column(BigInteger)
+    user_id: Mapped[int] = mapped_column(BigInteger)
+    login: Mapped[str | None] = mapped_column(Text)
+    item_id: Mapped[int | None] = mapped_column(ForeignKey("items.id", ondelete="SET NULL"))
+    status: Mapped[str] = mapped_column(Text, default="sending")
+    message: Mapped[str | None] = mapped_column(Text)
+    error: Mapped[str | None] = mapped_column(Text)
+    liked_at: Mapped[datetime | None] = mapped_column(TS)
+    created_at: Mapped[datetime] = mapped_column(TS, server_default=func.now())
+    sent_at: Mapped[datetime | None] = mapped_column(TS)
 
 
 class ScheduleState(Base):

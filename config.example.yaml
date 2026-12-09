@@ -18,6 +18,15 @@ intake:
   llm_max_px: 512         # long side of the photo the LLM sees
   llm_jpeg_quality: 70
   contact_sheet_size: 24  # thumbnails per contact sheet in bulk mode (one LLM call per sheet)
+  look:                   # same look for every photo: neutral whites, similar exposure (originals untouched)
+    enabled: true
+    target_v: 0.70        # median brightness a dim photo is brought toward
+    max_wb_shift: 0.15    # largest white-balance correction per channel (keeps colours true)
+    max_gamma_shift: 0.5  # how much a dim photo may be brightened
+    harmonize: true       # one backdrop brightness for the whole shop
+    target_bg_v: 0.82     # brightness of the backdrop (0-1)
+    bg_wb_strength: 0.0   # share of the backdrop's warm cast removed. 0 = off: a coloured wall is paint, not a cast,
+                          # and removing it makes the garments look cold (tested on yellow-wall photos)
 
 llm:
   backend: claude-cli     # claude-cli: your Claude subscription through `claude -p` | openai: any OpenAI-compatible API
@@ -55,9 +64,12 @@ publish:
 
 collect:
   own_every_h: 3
-  market_every_h: 12
-  market_pages: 2
+  market_every_h: 6
+  market_pages: 3
   retention_days: 90
+  gone_after_days: 1        # ask Vinted about a market listing once it has been out of the scanned pages this long
+  gone_checks_per_run: 40   # one request each
+  detail_fetches_per_run: 20  # one request each: description, photo count, publication date (0 = off)
 
 lab:
   min_sample: 30
@@ -70,3 +82,12 @@ booster:
 
 stock:
   locations: [bac-1, bac-2, etagere-1]
+
+# Message automatique à ceux qui likent une annonce publiée (jamais pour un brouillon).
+engage:
+  enabled: true
+  message: "Bonjour {login}, merci pour ton like ! N'hésite pas si tu as une question sur « {title} »."
+  max_per_day: 8            # plafond par jour
+  every_min: 5              # un message par passage, donc espacés d'au moins 5 minutes
+  active_hours: "09:00-21:00"
+  max_age_days: 3           # un like plus ancien ne reçoit rien

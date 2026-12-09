@@ -85,3 +85,23 @@ def test_render_sheet_grid(tmp_path):
     paths = [make_photo(tmp_path / f"{i}.jpg", size=(300, 200), mark=i) for i in range(10)]
     sheet = render_sheet(paths)
     assert sheet.width >= 4 * 200 and sheet.height > 0
+
+
+def test_rotation_turns_the_derived_copies_clockwise_and_leaves_the_original(tmp_path):
+    src = make_photo(tmp_path / "flat.jpg", size=(2400, 1200), gps=False)
+    raw = src.read_bytes()
+    rec = inspect(src)
+    for deg, portrait in ((0, False), (90, True), (180, False), (270, True)):
+        up, _ = derive(rec, tmp_path / f"d{deg}", upload_max_px=1600, llm_max_px=512, llm_quality=70, rotation=deg)
+        with Image.open(up) as im:
+            assert (im.height > im.width) is portrait and max(im.size) == 1600
+    assert src.read_bytes() == raw
+    # a marked corner shows the direction: top-left red pixel block goes to the top-right after 90 deg clockwise
+    im = Image.new("RGB", (40, 20), "white")
+    im.paste(Image.new("RGB", (4, 4), (255, 0, 0)), (0, 0))
+    mark = tmp_path / "mark.png"
+    im.save(mark)
+    up, _ = derive(inspect(mark), tmp_path / "m", upload_max_px=1600, llm_max_px=512, llm_quality=95, rotation=90)
+    with Image.open(up) as out:
+        r, g, b = out.getpixel((out.width - 3, 2))
+        assert r > 200 and g < 80 and b < 80

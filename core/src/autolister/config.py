@@ -39,6 +39,22 @@ class VintedCfg(_Section):
     domain: str = "fr"
 
 
+class LookCfg(_Section):
+    """A consistent look across the shop (see intake/look.py). Applied to both derived copies, never to originals."""
+
+    enabled: bool = True
+    target_v: float = Field(0.70, ge=0.3, le=0.95)       # median brightness a dim photo is brought toward
+    max_wb_shift: float = Field(0.15, ge=0, le=0.3)      # largest white-balance correction per channel
+    max_gamma_shift: float = Field(0.5, ge=0, le=1)      # how much a dim photo may be brightened
+    harmonize: bool = True                               # bring every backdrop to one brightness, reduce its warm cast
+    target_bg_v: float = Field(0.82, ge=0.4, le=0.95)    # brightness of the backdrop (0-1)
+    unify_wall: bool = True                              # bring a painted wall (worn photos) to one colour, garment and skin untouched
+    wall_color: tuple[int, int, int] = (218, 198, 120)   # the shop's wall colour
+    reframe: bool = True                                 # same 3:4 frame around the garment, clutter painted over
+    frame_aspect: float = Field(0.75, ge=0.5, le=1.2)    # width / height of the shop's frame
+    bg_wb_strength: float = Field(0.0, ge=0, le=1)       # share of the backdrop's warm cast removed; 0 = off (a yellow wall is paint, not a cast)
+
+
 class IntakeCfg(_Section):
     bulk_prefix: str = "vrac"
     stable_seconds: int = Field(20, ge=0)
@@ -47,6 +63,7 @@ class IntakeCfg(_Section):
     llm_max_px: int = Field(512, ge=128)
     llm_jpeg_quality: int = Field(70, ge=30, le=95)
     contact_sheet_size: int = Field(24, ge=4, le=48)
+    look: LookCfg = LookCfg()
 
 
 class TokenPrices(_Section):
@@ -110,13 +127,25 @@ class PublishCfg(_Section):
         return time.fromisoformat(a), time.fromisoformat(b)
 
 
+class EngageCfg(_Section):
+    """A short message to whoever likes one of the published listings, sent by the worker on its own."""
+
+    enabled: bool = True
+    message: str = "Bonjour {login}, merci pour ton like ! N'hésite pas si tu as une question sur « {title} »."
+    max_per_day: int = Field(8, ge=0)
+    every_min: float = Field(5, gt=0)             # one message per run: the gap between messages is the schedule
+    active_hours: str = "09:00-21:00"
+    max_age_days: float = Field(3, gt=0)          # older likes are not worth a message
+
+
 class CollectCfg(_Section):
     own_every_h: float = 3
-    market_every_h: float = 12
-    market_pages: int = 2
+    market_every_h: float = 6
+    market_pages: int = 3
     retention_days: int = 90
-    gone_checks_per_run: int = Field(20, ge=0)   # one request each: is this market listing still online?
-    gone_after_days: int = Field(3, ge=1)        # only check listings not seen for this long
+    gone_checks_per_run: int = Field(40, ge=0)   # one request each: is this market listing still online?
+    gone_after_days: int = Field(1, ge=1)        # only check listings not seen for this long
+    detail_fetches_per_run: int = Field(20, ge=0)  # one request each: description, photo count, publication date
 
 
 class LabCfg(_Section):
@@ -176,6 +205,7 @@ class Settings(_Section):
     pricing: PricingCfg = PricingCfg()
     publish: PublishCfg = PublishCfg()
     collect: CollectCfg = CollectCfg()
+    engage: EngageCfg = EngageCfg()
     lab: LabCfg = LabCfg()
     booster: BoosterCfg = BoosterCfg()
     sourcing: SourcingCfg = SourcingCfg()

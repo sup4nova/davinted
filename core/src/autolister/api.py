@@ -35,6 +35,11 @@ class Reason(Strict):
     reason: str | None = None
 
 
+class MergeBody(Strict):
+    sources: list[int]
+    first: bool = False  # the sources' photos go before the target's
+
+
 class JobRequest(Strict):
     kind: str
     params: dict[str, Any] = {}
@@ -120,6 +125,10 @@ def create_app(cfg: Settings, token: str, *, session: Callable = db_session) -> 
     @app.post("/items/{item_id}/reject", dependencies=guard)
     def reject(item_id: int, body: Reason) -> dict[str, Any]:
         return run(lambda: services.reject(item_id, body.reason, session=session))
+
+    @app.post("/items/{item_id}/merge", dependencies=guard)
+    def merge(item_id: int, body: MergeBody) -> dict[str, Any]:
+        return run(lambda: services.merge_items(item_id, body.sources, first=body.first, session=session))
 
     @app.post("/items/{item_id}/reprepare", dependencies=guard)
     def reprepare(item_id: int) -> dict[str, Any]:

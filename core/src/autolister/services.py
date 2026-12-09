@@ -14,7 +14,7 @@ from typing import Any
 from sqlalchemy import select
 
 from .db import session as db_session
-from .models import DecisionTrace, Item
+from .models import DecisionTrace, Event, Item, Photo
 from .pipeline import State, TransitionError, needs_review, transition
 from .workers.publish import missing_fields
 
@@ -134,6 +134,92 @@ def send_to_review(item_id: int, reason: str, *, session: Callable = db_session)
         except TransitionError as exc:
             raise ServiceError(str(exc)) from exc
         return {"id": item.id, "state": item.state}
+
+
+MERGEABLE = (State.GROUPED.value, State.NEEDS_REVIEW.value, State.READY.value)
+
+
+def merge_items(target_id: int, source_ids: list[int], *, first: bool = False,
+                session: Callable = db_session) -> dict[str, Any]:
+    """Put the photos of several items into one (e.g. worn shots with the flat shots of the same garment).
+
+    The sources are rejected with a note pointing at the target (nothing is deleted, the history stays).
+    ``first=True`` puts the sources' photos before the target's, so the main photo comes from a source.
+    The target goes back to GROUPED: its description must be written again from all the photos.
+    """
+    ids = list(dict.fromkeys(source_ids))
+    if not ids or target_id in ids:
+        raise ServiceError("il faut au moins un article à fusionner, différent de la cible")
+    with session() as s:
+        target = _get(s, target_id)
+        sources = [_get(s, i) for i in ids]
+        for it in (target, *sources):
+            if it.state not in MERGEABLE:
+                raise ServiceError(f"fusion impossible : l'article {it.id} est {it.state}")
+        mine = list(s.scalars(select(Photo).where(Photo.item_id == target.id).order_by(Photo.position)))
+        moved = [p for src in sources for p in s.scalars(select(Photo).where(Photo.item_id == src.id).order_by(Photo.position))]
+        ordered = [*moved, *mine] if first else [*mine, *moved]
+        for pos, photo in enumerate(ordered):
+            photo.item_id, photo.position = target.id, pos
+        for src in sources:
+            s.add(Event(item_id=src.id, kind="merge", detail={"into": target.id}))
+            transition(s, src, State.REJECTED, detail={"reason": f"fusionné dans l'article {target.id}"})
+        s.add(Event(item_id=target.id, kind="merge", detail={"from": ids, "photos": len(ordered)}))
+        if target.state != State.GROUPED.value:
+            transition(s, target, State.GROUPED)
+        target.review_reasons = []
+        return {"id": target.id, "photos": len(ordered), "merged": ids}
+
+
+def rotate_photo(photo_id: str, degrees: int, cfg: Any, *, session: Callable = db_session) -> dict[str, Any]:
+    """Set the rotation of a photo (clockwise degrees, absolute: 0, 90, 180 or 270) and rebuild its derived copies."""
+    from pathlib import Path
+
+    from .intake.derive import derive
+    from .intake.manifest import inspect
+
+    if degrees not in (0, 90, 180, 270):
+        raise ServiceError("la rotation doit être 0, 90, 180 ou 270 degrés")
+    with session() as s:
+        photo = s.get(Photo, photo_id)
+        if photo is None:
+            raise ServiceError("photo introuvable")
+        photo.rotation = degrees
+        for f in (photo.upload_path, photo.llm_path):
+            if f:
+                Path(f).unlink(missing_ok=True)
+        c = cfg.intake
+        up, small = derive(inspect(Path(photo.original_path)), cfg.paths.derived, upload_max_px=c.upload_max_px,
+                           llm_max_px=c.llm_max_px, llm_quality=c.llm_jpeg_quality, look=c.look, rotation=degrees, retouch=photo.retouch,
+                           worn=photo.position == 0)
+        photo.upload_path, photo.llm_path = str(up), str(small)
+        return {"id": photo.id, "rotation": degrees}
+
+
+def retouch_photo(photo_id: str, regions: list[dict[str, Any]], cfg: Any, *, session: Callable = db_session) -> dict[str, Any]:
+    """Set the regions erased on a photo's derived copies (see intake/retouch.py) and rebuild them."""
+    from pathlib import Path
+
+    from .intake.derive import derive
+    from .intake.manifest import inspect
+
+    for r in regions:
+        if len(r.get("polygon", [])) < 3 or len(r.get("skin", [])) != 2:
+            raise ServiceError("une zone à effacer a besoin d'un polygone (3 points ou plus) et d'un point de peau")
+    with session() as s:
+        photo = s.get(Photo, photo_id)
+        if photo is None:
+            raise ServiceError("photo introuvable")
+        photo.retouch = regions
+        for f in (photo.upload_path, photo.llm_path):
+            if f:
+                Path(f).unlink(missing_ok=True)
+        c = cfg.intake
+        up, small = derive(inspect(Path(photo.original_path)), cfg.paths.derived, upload_max_px=c.upload_max_px,
+                           llm_max_px=c.llm_max_px, llm_quality=c.llm_jpeg_quality, look=c.look,
+                           rotation=photo.rotation, retouch=regions, worn=photo.position == 0)
+        photo.upload_path, photo.llm_path = str(up), str(small)
+        return {"id": photo.id, "regions": len(regions)}
 
 
 def open_trace(*, session: Callable = db_session) -> int:
