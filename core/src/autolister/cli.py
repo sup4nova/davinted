@@ -184,12 +184,29 @@ def cmd_collect(args, cfg) -> int:
     from .workers import collect
 
     if args.what == "own":
-        print(json.dumps(collect.collect_own(_vinted(cfg))))
+        api = _vinted(cfg)
+        if getattr(args, "dates", False):
+            print(json.dumps(collect.backfill_published_at(api, session=session, limit=args.limit)))
+            return 0
+        if getattr(args, "import_", False):
+            listings = api.my_listings()
+            print(json.dumps({**collect.import_own(listings, session=session),
+                              **collect.collect_own(api, session=session, listings=listings)}))
+        else:
+            print(json.dumps(collect.collect_own(api)))
     else:
         from .vinted.api import RealVinted
         api = RealVinted.anonymous(cfg.vinted.domain)
         print(json.dumps({**collect.collect_market(api, cfg, session=session), **collect.check_gone(api, cfg, session=session),
                           **collect.fetch_details(api, cfg, session=session)}))
+    return 0
+
+
+def cmd_engage(args, cfg) -> int:
+    from .db import session
+    from .workers.engage import preview_like_messages
+
+    print(json.dumps(preview_like_messages(_vinted(cfg), cfg, session=session), ensure_ascii=False, indent=1))
     return 0
 
 
@@ -313,7 +330,15 @@ def main(argv: list[str] | None = None) -> int:
     pu.set_defaults(fn=cmd_publish)
     co = sub.add_parser("collect", help="read my listings (own) or the market watch queries (market)")
     co.add_argument("what", choices=["own", "market"])
+    co.add_argument("--dates", action="store_true",
+                    help="own: read the publication date of listings that miss it (one read each, at most --limit)")
+    co.add_argument("--limit", type=int, default=50)
+    co.add_argument("--import", dest="import_", action="store_true",
+                    help="own: first add to the database my listings and drafts it does not know (nothing sent to Vinted)")
     co.set_defaults(fn=cmd_collect)
+    en = sub.add_parser("engage", help="preview the messages to people who liked a listing (nothing is sent)")
+    en.add_argument("what", choices=["preview"])
+    en.set_defaults(fn=cmd_engage)
     sub.add_parser("keywords", help="recompute keyword scores from the market watch").set_defaults(fn=cmd_keywords)
     bo = sub.add_parser("booster", help="propose actions for stale listings, or run the approved ones")
     bo.add_argument("what", choices=["propose", "run"])

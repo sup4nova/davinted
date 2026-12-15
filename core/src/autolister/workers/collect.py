@@ -8,6 +8,7 @@ public description, photo count and publication date (one page read each, bounde
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -18,7 +19,7 @@ from sqlalchemy import select
 from ..config import Settings
 from ..db import session as db_session
 from ..models import Item, ItemSnapshot, MarketListing, MarketPrice, MarketQuery
-from ..vinted.api import VintedApi, VintedBlocked, VintedError
+from ..vinted.api import VintedApi, VintedBlocked, VintedError, VintedRateLimited
 
 log = logging.getLogger("collect")
 
@@ -43,16 +44,115 @@ def _ts(v: Any) -> datetime | None:
         return None
 
 
-def collect_own(api: VintedApi, *, session: Callable = db_session, now: datetime | None = None) -> dict[str, int]:
-    """One snapshot per listing of mine that the database knows; marks sold items."""
+def import_own(listings: list[dict[str, Any]], *, session: Callable = db_session) -> dict[str, int]:
+    """Create an item for each listing or draft of mine the database does not know yet.
+
+    Database only: nothing is sent to Vinted. Sold listings are not imported. An imported item has no
+    local photos and no enrichment; ``published_at`` comes from Vinted when given, else from the main
+    photo's upload time (``notes.published_at_source`` says which), and ``price_set_at`` is unknown so
+    it is set to ``published_at``: a price drop is then proposed only on stale listings, as for the others.
+    """
+    out = {"imported_published": 0, "imported_drafts": 0, "already_known": 0, "skipped_sold": 0}
+    with session() as s:
+        known = set(s.scalars(select(Item.vinted_item_id).where(Item.vinted_item_id.is_not(None))))
+        known |= set(s.scalars(select(Item.vinted_draft_id).where(Item.vinted_draft_id.is_not(None))))
+        for it in listings:
+            vid = int(it["id"])
+            if vid in known:
+                out["already_known"] += 1
+                continue
+            if it.get("is_closed"):
+                out["skipped_sold"] += 1
+                continue
+            draft = bool(it.get("is_draft"))
+            published_at, src = _ts(it.get("created_at")), "vinted"
+            if published_at is None:
+                published_at, src = _ts(it.get("photo_ts")), "photo"
+            if published_at is None:
+                src = "unknown"
+            title = it.get("title") or None
+            s.add(Item(label=title, title=title, price=_dec(it.get("price")), price_source="vinted_import",
+                       brand_title=it.get("brand"), state="DRAFTED" if draft else "PUBLISHED",
+                       source="vinted_import", published_mode="draft" if draft else "publish",
+                       vinted_item_id=None if draft else vid, vinted_draft_id=vid if draft else None,
+                       published_at=None if draft else published_at, price_set_at=None if draft else published_at,
+                       notes={"imported": True, "published_at_source": src, "size": it.get("size")}))
+            known.add(vid)
+            out["imported_drafts" if draft else "imported_published"] += 1
+    return out
+
+
+#: Waits after a 429, in seconds: 5, 10, 20, 40, then 60 minutes. Past the last one the run stops.
+RATE_LIMIT_WAITS = (300, 600, 1200, 2400, 3600, 3600)
+
+
+def backfill_published_at(api: VintedApi, *, session: Callable = db_session, limit: int = 50,
+                          pause_s: float = 20, waits: tuple[float, ...] = RATE_LIMIT_WAITS,
+                          sleep: Callable[[float], None] = time.sleep) -> dict[str, int]:
+    """Read the listing page of published items without ``published_at`` (one read each, at most ``limit``).
+
+    Read-only toward Vinted, ``pause_s`` between two reads. A 429 waits (``waits``, longer each time) and
+    reads the same listing again; when the waits run out, or on a 403 / anti-bot page, VintedBlocked is
+    raised and the run stops. ``price_set_at`` takes the same date when it was unknown too; the
+    description is kept when missing."""
+    out = {"dated": 0, "undated": 0, "rate_limit_waits": 0}
+    with session() as s:
+        todo = list(s.scalars(select(Item.id).where(Item.state == "PUBLISHED", Item.vinted_item_id.is_not(None),
+                                                     Item.published_at.is_(None)).order_by(Item.id).limit(limit)))
+    for n, item_id in enumerate(todo):
+        if n:
+            sleep(pause_s)
+        with session() as s:
+            vid = s.get(Item, item_id).vinted_item_id
+        while True:
+            try:
+                detail = api.listing_detail(vid)
+                break
+            except VintedRateLimited as exc:
+                if out["rate_limit_waits"] >= len(waits):
+                    raise
+                wait = waits[out["rate_limit_waits"]]
+                out["rate_limit_waits"] += 1
+                log.warning("rate limited, waiting", extra={"data": {"item": item_id, "wait_s": wait, "error": str(exc)[:120]}})
+                sleep(wait)
+            except VintedBlocked:
+                raise
+            except VintedError as exc:
+                log.warning("published_at", extra={"data": {"item": item_id, "error": str(exc)[:120]}})
+                detail = {}
+                break
+        when = _ts(detail.get("published_at"))
+        with session() as s:
+            item = s.get(Item, item_id)
+            if detail.get("description") and not item.description:  # same page: keep the text as published
+                item.description = detail["description"]
+            if when is None:
+                out["undated"] += 1
+                continue
+            item.published_at = when
+            item.price_set_at = item.price_set_at or when
+            item.notes = {**(item.notes or {}), "published_at_source": "vinted"}
+            out["dated"] += 1
+        log.info("published_at", extra={"data": {"item": item_id, "done": n + 1, "of": len(todo)}})
+    return out
+
+
+def collect_own(api: VintedApi, *, session: Callable = db_session, now: datetime | None = None,
+                listings: list[dict[str, Any]] | None = None) -> dict[str, int]:
+    """One snapshot per listing of mine that the database knows; marks sold items.
+
+    ``listings`` is ``api.my_listings()`` when already read (one Vinted read for import + snapshots)."""
     now = now or datetime.now(UTC)
-    listings = {it["id"]: it for it in api.my_listings()}
+    listings = {it["id"]: it for it in (api.my_listings() if listings is None else listings)}
     snaps = sold = 0
     with session() as s:
         for item in s.scalars(select(Item).where(Item.vinted_item_id.is_not(None))):
             it = listings.get(item.vinted_item_id)
             if it is None:
                 continue
+            if item.published_at is None and (when := _ts(it.get("created_at")) or _ts(it.get("photo_ts"))):
+                item.published_at, item.price_set_at = when, item.price_set_at or when
+                item.notes = {**(item.notes or {}), "published_at_source": "vinted" if it.get("created_at") else "photo"}
             flags = {k: it[k] for k in ("is_closed", "is_reserved", "is_hidden") if it.get(k)}
             s.add(ItemSnapshot(item_id=item.id, ts=now, views=it.get("views"), favourites=it.get("favourites"),
                                price=_dec(it.get("price")), flags=flags))

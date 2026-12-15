@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from autolister.models import IntakeBatch, Item, LikeMessage
 from autolister.vinted.api import UncertainOutcome
-from autolister.workers.engage import send_like_messages
+from autolister.workers.engage import preview_like_messages, send_like_messages
 
 TZ = ZoneInfo("Europe/Paris")
 NOON = datetime(2026, 6, 3, 12, 0, tzinfo=TZ)
@@ -73,3 +73,16 @@ def test_unclear_outcome_is_recorded_and_never_retried(db, cfg):
     assert send_like_messages(api, cfg, session=db, now=NOON + timedelta(minutes=10))["sent"] == 0
     with db() as s:
         assert s.scalars(select(LikeMessage.status)).all() == ["uncertain"]
+
+
+def test_preview_lists_what_would_be_sent_without_sending_or_writing(db, cfg):
+    cfg.engage.enabled = False
+    published(db)
+    published(db, vid=901, state="DRAFTED")
+    api = FakeApi([like(user=1), like(user=1), like(user=2, hours_ago=24 * 10), like(item=901, user=3)])
+    out = preview_like_messages(api, cfg, session=db, now=NOON)
+    assert out["count"] == 1 and out["enabled"] is False
+    assert out["messages"][0]["text"].startswith("Bonjour Zoe") and out["messages"][0]["vinted_item_id"] == 900
+    assert api.sent == []
+    with db() as s:
+        assert s.scalars(select(LikeMessage)).all() == []

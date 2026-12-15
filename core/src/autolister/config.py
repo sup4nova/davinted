@@ -155,11 +155,29 @@ class LabCfg(_Section):
 class BoosterCfg(_Section):
     stale_days: int = 10
     drop_pct: float = 10
-    relist_after_days: int = 30
+    relist_after_days: float = Field(30, gt=0)   # 1 = after 24 h online
+    relist_max_favourites: int = Field(5, ge=1)  # relist only listings with fewer likes than this
+    relist_popular_after_days: float | None = Field(None, gt=0)  # listings at or over that: relist after this (None: never)
+    relist_check_every_h: float = Field(24, gt=0)  # how often the worker looks for listings to relist (no Vinted read)
+    offers_check_every_h: float = Field(24, gt=0)  # how often the worker reads the likes and proposes offers
+    offer_after_like_h: float = Field(0, ge=0)     # an offer only once the like is this old
+    relist_offer_grace_h: float = Field(168, ge=0)  # no relist this long after an offer was made on the listing
+    auto_kinds: list[str] = []                     # actions approved without a human: "offer_liker", "relist", "drop_price"
     relist_daily_max: int = 5
+    relist_min_gap_h: float = Field(0, ge=0)     # at least this long between two relists (0: no gap)
+    relist_rotate_cover: bool = False            # relist with the next photo as cover (less like a duplicate)
+    relist_hours: str | None = None              # local hours relists are proposed in, e.g. "17:00-22:00" (None: any time)
+
+    @field_validator("relist_hours")
+    @classmethod
+    def _relist_hours(cls, v: str | None) -> str | None:
+        if v is not None and not re.fullmatch(r"\d{2}:\d{2}-\d{2}:\d{2}", v):
+            raise ValueError("relist_hours must look like 17:00-22:00")
+        return v
     max_relists_per_item: int = Field(1, ge=0)   # never a relist loop
     offer_discount_pct: float = Field(10, ge=0, lt=100)
-    offer_cooldown_days: int = Field(7, ge=1)    # one offer per item and per week
+    offer_cooldown_days: int = Field(7, ge=1)    # one offer per person and per item, per week
+    offers_per_item: int = Field(1, ge=1)        # people of one listing offered a price within that week
     action_interval_s: int = Field(5, ge=1)      # pause between two account actions
     daily_max_actions: int = Field(30, ge=0)
 
@@ -195,6 +213,14 @@ class StockCfg(_Section):
     locations: list[str] = []
 
 
+class NtfyCfg(_Section):
+    server: str = "https://ntfy.sh"
+    topic: str = ""   # empty: no notification. Anyone who knows a topic on a public server can read it
+    token: str = ""   # access token, for a protected topic
+
+
+
+
 class Settings(_Section):
     timezone: str = "Europe/Paris"  # defines "today" for quotas, budgets and active hours
     paths: Paths = Paths()
@@ -210,6 +236,7 @@ class Settings(_Section):
     booster: BoosterCfg = BoosterCfg()
     sourcing: SourcingCfg = SourcingCfg()
     stock: StockCfg = StockCfg()
+    ntfy: NtfyCfg = NtfyCfg()
 
 
 class Secrets(BaseModel):

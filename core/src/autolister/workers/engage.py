@@ -9,7 +9,7 @@ outcome is unclear: nobody gets the same message twice.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -35,6 +35,38 @@ def _when(value: Any, default: datetime) -> datetime:
         return default
 
 
+def _pending(api: VintedApi, cfg: Settings, session: Callable, now: datetime) -> Iterator[dict[str, Any]]:
+    """Likes that would get a message, newest first: published listing, nobody messaged yet, recent enough."""
+    with session() as s:
+        live = {i.vinted_item_id: (i.id, i.title) for i in s.scalars(select(Item).where(
+            Item.state == "PUBLISHED", Item.vinted_item_id.is_not(None)))}
+        known = {(m.vinted_item_id, m.user_id) for m in s.scalars(select(LikeMessage))}
+    if not live:
+        return
+    for like in api.item_likers():                      # newest first
+        key = (like["item_id"], like["user_id"])
+        if like["item_id"] not in live or key in known:
+            continue
+        liked_at = _when(like.get("at"), now)
+        if now - liked_at > timedelta(days=cfg.engage.max_age_days):
+            continue
+        known.add(key)
+        item_id, title = live[like["item_id"]]
+        yield {"vinted_item_id": like["item_id"], "user_id": like["user_id"], "login": like.get("login"),
+               "item_id": item_id, "title": title, "liked_at": liked_at,
+               "text": cfg.engage.message.format(login=like.get("login") or "", title=title or "")}
+
+
+def preview_like_messages(api: VintedApi, cfg: Settings, *, session: Callable = db_session,
+                          now: datetime | None = None) -> dict[str, Any]:
+    """What the worker would send once ``engage.enabled`` is on. Reads likers only: nothing sent, nothing written."""
+    now = now or datetime.now(UTC)
+    c = cfg.engage
+    msgs = [{**m, "liked_at": m["liked_at"].isoformat()} for m in _pending(api, cfg, session, now)]
+    return {"enabled": c.enabled, "max_per_day": c.max_per_day, "active_hours": c.active_hours,
+            "max_age_days": c.max_age_days, "count": len(msgs), "messages": msgs}
+
+
 def send_like_messages(api: VintedApi, cfg: Settings, *, session: Callable = db_session,
                        now: datetime | None = None) -> dict[str, Any]:
     c = cfg.engage
@@ -50,29 +82,19 @@ def send_like_messages(api: VintedApi, cfg: Settings, *, session: Callable = db_
             LikeMessage.sent_at >= midnight, LikeMessage.status.in_(("sent", "uncertain")))) or 0
         if today >= c.max_per_day:
             return {"sent": 0, "why": "daily limit"}
-        live = {i.vinted_item_id: (i.id, i.title) for i in s.scalars(select(Item).where(
-            Item.state == "PUBLISHED", Item.vinted_item_id.is_not(None)))}
-        known = {(m.vinted_item_id, m.user_id) for m in s.scalars(select(LikeMessage))}
-    if not live:
-        return {"sent": 0, "why": "no published listing"}
-    for like in api.item_likers():                      # newest first
-        key = (like["item_id"], like["user_id"])
-        if like["item_id"] not in live or key in known:
-            continue
-        liked_at = _when(like.get("at"), now)
-        if now - liked_at > timedelta(days=c.max_age_days):
-            continue
-        item_id, title = live[like["item_id"]]
-        text = c.message.format(login=like.get("login") or "", title=title or "")
+        if not s.scalar(select(func.count()).select_from(Item).where(
+                Item.state == "PUBLISHED", Item.vinted_item_id.is_not(None))):
+            return {"sent": 0, "why": "no published listing"}
+    for m in _pending(api, cfg, session, now):
         with session() as s:                              # claimed before sending: never twice
-            row = LikeMessage(vinted_item_id=like["item_id"], user_id=like["user_id"], login=like.get("login"),
-                              item_id=item_id, message=text, liked_at=liked_at)
+            row = LikeMessage(vinted_item_id=m["vinted_item_id"], user_id=m["user_id"], login=m["login"],
+                              item_id=m["item_id"], message=m["text"], liked_at=m["liked_at"])
             s.add(row)
             s.flush()
             row_id = row.id
         status, error = "sent", None
         try:
-            api.message_liker(like["item_id"], like["user_id"], text)
+            api.message_liker(m["vinted_item_id"], m["user_id"], m["text"])
         except VintedBlocked:
             _finish(session, row_id, "failed", "blocked", now)
             raise
@@ -81,7 +103,7 @@ def send_like_messages(api: VintedApi, cfg: Settings, *, session: Callable = db_
         except VintedError as exc:
             status, error = "failed", str(exc)[:200]
         _finish(session, row_id, status, error, now)
-        log.info("like message", extra={"data": {"item": item_id, "user": like["user_id"], "status": status}})
+        log.info("like message", extra={"data": {"item": m["item_id"], "user": m["user_id"], "status": status}})
         return {"sent": int(status == "sent"), "status": status}
     return {"sent": 0, "why": "nothing new"}
 

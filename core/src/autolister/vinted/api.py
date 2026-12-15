@@ -7,6 +7,7 @@ retry around a block.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -17,6 +18,10 @@ class VintedError(Exception):
 
 class VintedBlocked(VintedError):
     """Vinted refused (403, anti-bot, 429). The run stops here."""
+
+
+class VintedRateLimited(VintedBlocked):
+    """A 429: too many requests. Waiting before the next one is allowed; a 403 or anti-bot page is not that."""
 
 
 class UncertainOutcome(VintedError):
@@ -45,7 +50,7 @@ class VintedApi(Protocol):
     def set_price(self, vinted_id: int, price: float) -> None: ...
     def likers(self, vinted_id: int) -> list[dict[str, Any]]: ...  # {user_id, login, at}
     def offer_to_liker(self, vinted_id: int, user_id: int, price: float, text: str | None) -> None: ...
-    def relist(self, vinted_id: int, photo_paths: list[Path]) -> dict[str, Any]: ...  # {id}
+    def relist(self, vinted_id: int, photo_paths: list[Path], description: str | None = None) -> dict[str, Any]: ...  # {id}
 
     # -- market watch --
     def search_listings(self, *, text: str = "", catalog_id: int | None = None, brand_id: int | None = None,
@@ -64,6 +69,24 @@ class VintedApi(Protocol):
     def send_offer(self, vinted_id: int, price: float) -> None: ...
     def checkout_prepare(self, vinted_id: int) -> dict[str, Any]: ...  # {purchase_id, total, checkout_url, ready, problems}
     def checkout_pay(self, purchase_id: str, confirmed_total: str) -> dict[str, Any]: ...  # {status, reason, checkout_url}
+
+
+def _status(exc: Exception) -> int | None:
+    """The HTTP status of a client error. Some client calls (the item page) give it only in the text."""
+    status = getattr(exc, "status", None)
+    if status is None:
+        m = re.match(r"HTTP (\d{3})\b", str(exc))
+        status = int(m.group(1)) if m else None
+    return status
+
+
+def _refusal(msg: str, *, status: int | None, text: str = "", blocked: bool = False) -> VintedBlocked | None:
+    """The refusal to raise for a failed call, or None when it is an ordinary error."""
+    if "anti-bot" in text or blocked or status == 403:
+        return VintedBlocked(msg)
+    if status == 429:
+        return VintedRateLimited(msg)
+    return None
 
 
 def flat_options(opts: Any) -> list[dict[str, Any]]:
@@ -101,8 +124,10 @@ class RealVinted:
         if r.ok:
             return r
         reason = getattr(r, "error_reason", "") or f"HTTP {getattr(r, 'status', 0)}"
-        if getattr(r, "blocked", False) or getattr(r, "status", 0) in (403, 429):
-            raise VintedBlocked(f"{what}: {reason}"[:200])
+        refusal = _refusal(f"{what}: {reason}"[:200], status=getattr(r, "status", None), text=str(reason),
+                           blocked=bool(getattr(r, "blocked", False)))
+        if refusal:
+            raise refusal
         raise VintedError(f"{what}: {reason}"[:200])
 
     def _call(self, what: str, fn, *a, **kw):
@@ -112,8 +137,9 @@ class RealVinted:
             return fn(*a, **kw)
         except ApiError as exc:
             text = str(exc)
-            if getattr(exc, "status", 0) in (403, 429) or "anti-bot" in text:
-                raise VintedBlocked(f"{what}: {text[:160]}") from exc
+            refusal = _refusal(f"{what}: {text[:160]}", status=_status(exc), text=text)
+            if refusal:
+                raise refusal from exc
             raise VintedError(f"{what}: {text[:160]}") from exc
 
     # -- VintedApi ---------------------------------------------------------------------
@@ -210,17 +236,35 @@ class RealVinted:
             raise UncertainOutcome("create_listing: accepted, but no id in the answer")
         return {"id": new_id, "is_draft": draft}
 
+    MY_LISTINGS_MAX_PAGES = 10
+
     def my_listings(self) -> list[dict[str, Any]]:
-        r = self._ok(self._call("my_listings", self.v.user_items, self.v.my_id(), per_page=96), "my_listings")
-        out = []
-        for it in r.data.get("items") or []:
-            price = it.get("price")
-            amount = price.get("amount") if isinstance(price, dict) else price
-            out.append({"id": int(it["id"]), "title": it.get("title") or "", "price": amount,
-                        "views": it.get("view_count"), "favourites": it.get("favourite_count"),
-                        "is_draft": bool(it.get("is_draft")), "is_closed": bool(it.get("is_closed")),
-                        "is_reserved": bool(it.get("is_reserved")), "is_hidden": bool(it.get("is_hidden"))})
-        return out
+        """Every entry of my wardrobe (drafts included), all pages, at most ``MY_LISTINGS_MAX_PAGES`` reads."""
+        out: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            r = self._ok(self._call("my_listings", self.v.user_items, self.v.my_id(), page=page, per_page=96),
+                         "my_listings")
+            for it in r.data.get("items") or []:
+                price = it.get("price")
+                amount = price.get("amount") if isinstance(price, dict) else price
+                photo = it.get("photo") if isinstance(it.get("photo"), dict) else None
+                if photo is None:  # the wardrobe gives a "photos" list; the main photo comes first
+                    photos = [p for p in (it.get("photos") or []) if isinstance(p, dict)]
+                    photo = next((p for p in photos if p.get("is_main")), photos[0] if photos else {})
+                out.append({"id": int(it["id"]), "title": it.get("title") or "", "price": amount,
+                            "views": it.get("view_count"), "favourites": it.get("favourite_count"),
+                            "is_draft": bool(it.get("is_draft")), "is_closed": bool(it.get("is_closed")),
+                            "is_reserved": bool(it.get("is_reserved")), "is_hidden": bool(it.get("is_hidden")),
+                            "brand": it.get("brand_title") or it.get("brand") or None,
+                            "size": it.get("size_title") or it.get("size") or None,
+                            # when the listing went online, if Vinted says so; else the main photo's upload time
+                            "created_at": it.get("created_at_ts") or it.get("created_at"),
+                            "photo_ts": (photo.get("high_resolution") or {}).get("timestamp")})
+            total = ((r.data.get("pagination") or {}).get("total_pages")) or 1
+            if page >= total or page >= self.MY_LISTINGS_MAX_PAGES or not r.data.get("items"):
+                return out
+            page += 1
 
     def set_price(self, vinted_id: int, price: float) -> None:
         try:
@@ -239,11 +283,13 @@ class RealVinted:
             raise UncertainOutcome(f"offer_to_liker: {type(exc).__name__}") from exc
         self._ok(r, "offer_to_liker")
 
-    def relist(self, vinted_id: int, photo_paths: list[Path]) -> dict[str, Any]:
+    def relist(self, vinted_id: int, photo_paths: list[Path], description: str | None = None) -> dict[str, Any]:
+        """Delete and publish again; ``description`` replaces the text of the new listing when given."""
         from vinted_mcp import automation
 
+        changes = {"description": description} if description else {}
         try:
-            out = automation.relist(self.v, vinted_id, photo_paths=[str(p) for p in photo_paths])
+            out = automation.relist(self.v, vinted_id, photo_paths=[str(p) for p in photo_paths], **changes)
         except Exception as exc:
             raise UncertainOutcome(f"relist: {type(exc).__name__}: {exc}"[:200]) from exc
         # the old listing is already deleted at this point: anything but a clean new id needs a human
@@ -274,8 +320,9 @@ class RealVinted:
         except ApiError as exc:
             if getattr(exc, "status", None) == 404:
                 return False
-            if getattr(exc, "status", None) in (403, 429) or "anti-bot" in str(exc):
-                raise VintedBlocked(f"item {vinted_id}: {exc}"[:200]) from exc
+            refusal = _refusal(f"item {vinted_id}: {exc}"[:200], status=_status(exc), text=str(exc))
+            if refusal:
+                raise refusal from exc
             raise VintedError(f"item {vinted_id}: {exc}"[:200]) from exc
         return True
 

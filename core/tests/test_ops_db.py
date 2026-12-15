@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
+import pytest
 from sqlalchemy import select
 
 from autolister import keywords
@@ -18,10 +20,18 @@ from autolister.models import (
     MarketListing,
     MarketPrice,
     MarketQuery,
+    Photo,
 )
-from autolister.vinted.api import UncertainOutcome, VintedBlocked, VintedError
+from autolister.vinted.api import UncertainOutcome, VintedBlocked, VintedError, VintedRateLimited
 from autolister.workers import booster
-from autolister.workers.collect import check_gone, collect_market, collect_own, fetch_details
+from autolister.workers.collect import (
+    backfill_published_at,
+    check_gone,
+    collect_market,
+    collect_own,
+    fetch_details,
+    import_own,
+)
 
 T0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
 
@@ -55,6 +65,10 @@ class Api:
     def likers(self, vid):
         return self.liker_rows
 
+    def item_likers(self):  # all my listings at once: rows without an item are on listing 9001
+        self.calls.append(("item_likers",))
+        return [{"item_id": 9001, **r} for r in self.liker_rows]
+
     def listing_detail(self, vid):
         self.calls.append(("detail", vid))
         d = self.details.get(vid, {})
@@ -70,9 +84,9 @@ class Api:
         self._maybe()
         self.calls.append(("offer", vid, uid, price))
 
-    def relist(self, vid, paths):
+    def relist(self, vid, paths, description=None):
         self._maybe()
-        self.calls.append(("relist", vid, len(paths)))
+        self.calls.append(("relist", vid, len(paths)) + ((description,) if description else ()))
         return {"id": vid + 1000}
 
 
@@ -222,11 +236,12 @@ def test_no_floor_means_never_below_half_the_price():
 
 
 def test_relist_is_rare_and_capped():
-    kw = {"published_at": days(-40), "relist_count": 0, "fav_gain_total": 1, "now": days(0), "cfg": CFG}
+    kw = {"published_at": days(-40), "relist_count": 0, "favourites": 1, "now": days(0), "cfg": CFG}
     assert booster.propose_relist(**kw) is not None
     assert booster.propose_relist(**{**kw, "relist_count": 1}) is None       # never a loop
     assert booster.propose_relist(**{**kw, "published_at": days(-10)}) is None
-    assert booster.propose_relist(**{**kw, "fav_gain_total": 9}) is None     # it attracts people
+    assert booster.propose_relist(**{**kw, "favourites": 5}) is None         # it attracts people
+    assert booster.propose_relist(**{**kw, "favourites": None}) is None      # no reading of the listing yet
 
 
 def test_offer_goes_to_one_liker_only_never_twice():
@@ -312,3 +327,260 @@ def test_daily_cap_blocks_and_uncertain_or_block_stop_the_run(db, cfg):
     assert res[0].outcome == "blocked"
     with db() as s:
         assert s.scalars(select(BoosterAction).where(BoosterAction.kind == "drop_price")).one().status == "approved"
+
+
+def test_import_own_adds_unknown_listings_and_drafts_once(db):
+    live_item(db, 9001)
+    rows = [{"id": 9001, "title": "known", "price": "20"},
+            {"id": 9100, "title": "Pull Zara", "price": "12.0", "created_at": "1767225600",
+             "views": 40, "favourites": 3},
+            {"id": 9101, "title": "Robe", "price": "15", "photo_ts": 1767312000},
+            {"id": 9102, "title": "Jupe", "price": "9", "is_draft": True},
+            {"id": 9103, "title": "Vendu", "price": "30", "is_closed": True}]
+    assert import_own(rows, session=db) == {"imported_published": 2, "imported_drafts": 1, "already_known": 1,
+                                            "skipped_sold": 1}
+    assert import_own(rows, session=db)["already_known"] == 4  # nothing imported twice
+    with db() as s:
+        pull = s.scalars(select(Item).where(Item.vinted_item_id == 9100)).one()
+        assert pull.state == "PUBLISHED" and pull.price == Decimal("12.00") and pull.source == "vinted_import"
+        assert pull.published_at == datetime(2026, 1, 1, tzinfo=UTC) == pull.price_set_at
+        assert pull.notes["published_at_source"] == "vinted"
+        assert s.scalars(select(Item).where(Item.vinted_item_id == 9101)).one().notes["published_at_source"] == "photo"
+        draft = s.scalars(select(Item).where(Item.vinted_draft_id == 9102)).one()
+        assert draft.state == "DRAFTED" and draft.vinted_item_id is None and draft.published_at is None
+    # the same read then feeds the snapshots: imported published listings get one, drafts do not
+    assert collect_own(Api(), session=db, now=days(0), listings=rows) == {"snapshots": 3, "newly_sold": 0}
+
+
+def test_offers_per_item_covers_several_likers_never_the_same_twice(db, cfg):
+    cfg.booster.max_relists_per_item = 0
+    cfg.booster.offers_per_item = 3
+    i = live_item(db, price_set_at=days(-1))
+    with_snaps(db, i, 4, 4)
+    likers = [{"user_id": u, "login": f"u{u}"} for u in (1, 2, 3, 4)]
+    made = booster.propose_all(cfg, Api(likers=likers), session=db, now=days(0))
+    assert [m.params["user_id"] for m in made] == [1, 2, 3]
+    assert booster.propose_all(cfg, Api(likers=likers), session=db, now=days(1)) == []  # week's quota used
+    cfg.booster.offers_per_item = 5
+    made = booster.propose_all(cfg, Api(likers=likers), session=db, now=days(1))
+    assert [m.params["user_id"] for m in made] == [4]                                  # only the one not offered yet
+
+
+def test_relist_after_a_day_under_the_like_threshold_but_never_over_an_offer(db, cfg):
+    cfg.booster.relist_after_days, cfg.booster.max_relists_per_item = 1, 3
+    quiet = live_item(db, 9001, published_at=days(-2), price_set_at=days(-2))
+    liked = live_item(db, 9002, published_at=days(-2), price_set_at=days(-2))
+    fresh = live_item(db, 9003, published_at=days(0) - timedelta(hours=12), price_set_at=days(-1))
+    offered = live_item(db, 9004, published_at=days(-2), price_set_at=days(-2))
+    with db() as s:
+        for i, favs in ((quiet, 4), (liked, 5), (fresh, 0), (offered, 2)):
+            s.add(ItemSnapshot(item_id=i, ts=days(0) - timedelta(hours=1), views=10, favourites=favs))
+        s.add(BoosterAction(item_id=offered, kind="offer_liker", params={"user_id": 7}, reason="r", status="done",
+                            proposed_at=days(-1)))
+    made = booster.propose_all(cfg, None, session=db, now=days(0))
+    assert [(m.item_id, m.kind) for m in made] == [(quiet, "relist")]
+    assert "4 like(s)" in made[0].reason
+
+
+def test_backfill_published_at_dates_listings_and_stops_on_refusal(db):
+    a = live_item(db, 9001, published_at=None, price_set_at=None)
+    b = live_item(db, 9002, published_at=None, price_set_at=None)
+    api = Api(details={9001: {"published_at": 1767225600, "description": "Jean en bon état"}, 9002: VintedError("gone")})
+    sleeps = []
+    assert backfill_published_at(api, session=db, sleep=sleeps.append) == {"dated": 1, "undated": 1, "rate_limit_waits": 0}
+    assert sleeps == [20]                                   # a pause between two reads
+    with db() as s:
+        assert s.get(Item, a).description == "Jean en bon état"
+        assert s.get(Item, a).published_at == datetime(2026, 1, 1, tzinfo=UTC) == s.get(Item, a).price_set_at
+        assert s.get(Item, b).published_at is None
+    api.details = {9002: VintedBlocked("403")}
+    with pytest.raises(VintedBlocked):
+        backfill_published_at(api, session=db, sleep=sleeps.append)
+
+
+class RateLimitedApi(Api):
+    def __init__(self, fails, detail):
+        super().__init__()
+        self.fails, self.detail, self.reads = fails, detail, 0
+
+    def listing_detail(self, vid):
+        self.reads += 1
+        if self.reads <= self.fails:
+            raise VintedRateLimited("item: HTTP 429")
+        return self.detail
+
+
+def test_backfill_waits_longer_after_each_429_then_gives_up(db):
+    a = live_item(db, 9001, published_at=None, price_set_at=None)
+    sleeps = []
+    api = RateLimitedApi(2, {"published_at": 1767225600})
+    out = backfill_published_at(api, session=db, waits=(300, 600, 1200), sleep=sleeps.append)
+    assert out == {"dated": 1, "undated": 0, "rate_limit_waits": 2} and sleeps == [300, 600] and api.reads == 3
+    with db() as s:
+        s.get(Item, a).published_at = None
+    with pytest.raises(VintedRateLimited):
+        backfill_published_at(RateLimitedApi(9, {}), session=db, waits=(300, 600), sleep=sleeps.append)
+
+
+def test_collect_own_fills_a_missing_publication_date_from_the_photo(db):
+    i = live_item(db, 9001, published_at=None, price_set_at=None)
+    rows = [{"id": 9001, "title": "t", "price": "20", "views": 1, "favourites": 0, "photo_ts": 1767225600}]
+    collect_own(Api(), session=db, now=days(0), listings=rows)
+    with db() as s:
+        it = s.get(Item, i)
+        assert it.published_at == datetime(2026, 1, 1, tzinfo=UTC) == it.price_set_at
+        assert it.notes["published_at_source"] == "photo"
+
+
+def test_two_step_relist_rule_12h_when_few_likes_24h_for_the_rest():
+    cfg = BoosterCfg(relist_after_days=0.5, relist_popular_after_days=1, max_relists_per_item=3)
+    kw = {"relist_count": 0, "now": days(0), "cfg": cfg}
+    h = lambda n: days(0) - timedelta(hours=n)
+    assert booster.propose_relist(published_at=h(11), favourites=0, **kw) is None
+    assert "2 like(s)" in booster.propose_relist(published_at=h(13), favourites=2, **kw).reason
+    assert booster.propose_relist(published_at=h(13), favourites=7, **kw) is None
+    assert "7 likes" in booster.propose_relist(published_at=h(25), favourites=7, **kw).reason
+    assert booster.propose_relist(published_at=h(25), favourites=7, **{**kw, "relist_count": 3}) is None
+    assert booster.propose_relist(published_at=h(25), favourites=7, **{**kw, "cfg": BoosterCfg(relist_after_days=0.5)}) is None
+
+
+def test_relist_publishes_the_reviewed_description_and_keeps_it(db, cfg):
+    cfg.booster.relist_after_days = 1
+    i = live_item(db, 9001, published_at=days(-2), price_set_at=days(-2), description="old",
+                  notes={"description_next": "Nouveau texte relu"})
+    with db() as s:
+        s.add(ItemSnapshot(item_id=i, ts=days(0) - timedelta(hours=1), views=3, favourites=1))
+    made = booster.propose_all(cfg, None, session=db, now=days(0))
+    assert made[0].kind == "relist" and made[0].params == {"description": "Nouveau texte relu"}
+    approve_all(db)
+    api = Api()
+    res, _ = run_exec(cfg, db, api)
+    assert res[0].outcome == "done" and api.calls == [("relist", 9001, 0, "Nouveau texte relu")]
+    with db() as s:
+        it = s.get(Item, i)
+        assert it.description == "Nouveau texte relu" and "description_next" not in it.notes and it.vinted_item_id == 10001
+
+
+def test_autopilot_offers_six_hours_after_a_like_and_relists_on_its_own(db, cfg):
+    b = cfg.booster
+    b.auto_kinds, b.offer_after_like_h, b.relist_offer_grace_h = ["offer_liker", "relist"], 6, 12
+    b.relist_after_days, b.relist_popular_after_days, b.max_relists_per_item = 0.5, 1, 3
+    b.offers_per_item, b.relist_daily_max = 10, 1
+    liked = live_item(db, 9001, published_at=days(-2), price_set_at=days(-2))
+    quiet = live_item(db, 9002, published_at=days(-2), price_set_at=days(-2))
+    with db() as s:
+        for i in (liked, quiet):
+            s.add(ItemSnapshot(item_id=i, ts=days(0) - timedelta(hours=1), views=5, favourites=1))
+    likes = [{"user_id": 1, "login": "old", "at": (days(0) - timedelta(hours=7)).isoformat()},
+             {"user_id": 2, "login": "new", "at": (days(0) - timedelta(hours=2)).isoformat()}]
+    api = Api(likers=likes)
+    made = booster.propose_all(cfg, api, session=db, now=days(0))
+    assert sorted((m.item_id, m.kind, m.params.get("user_id")) for m in made) == [(liked, "offer_liker", 1), (quiet, "relist", None)]
+    assert api.calls == [("item_likers",)]                     # one read of the likes for every listing
+    with db() as s:
+        assert {a.status for a in s.scalars(select(BoosterAction))} == {"approved"}
+        assert all("automatiquement" in a.reason for a in s.scalars(select(BoosterAction)))
+    # the second like is 6 h old later on; the liked listing stays protected from a relist while offers are fresh
+    with db() as s:
+        for a in s.scalars(select(BoosterAction)):
+            a.status = "done"
+    made = booster.propose_all(cfg, api, session=db, now=days(0) + timedelta(hours=5))
+    assert [(m.item_id, m.kind, m.params.get("user_id")) for m in made] == [(liked, "offer_liker", 2)]
+
+
+def test_relists_weakest_first_one_per_run_with_a_gap(db, cfg):
+    b = cfg.booster
+    b.relist_after_days, b.relist_daily_max, b.relist_min_gap_h, b.max_relists_per_item = 0.5, 4, 3, 3
+    b.auto_kinds = ["relist"]
+    ids = {}
+    for vid, favs, views in ((9001, 3, 50), (9002, 0, 40), (9003, 0, 10), (9004, 4, 5)):
+        ids[vid] = live_item(db, vid, published_at=days(-2), price_set_at=days(0))
+        with db() as s:
+            s.add(ItemSnapshot(item_id=ids[vid], ts=days(0) - timedelta(hours=1), views=views, favourites=favs))
+    order = []
+    for h in (0, 1, 3, 6, 9, 12):
+        made = booster.propose_all(cfg, None, session=db, now=days(0) + timedelta(hours=h))
+        order += [(h, m.item_id) for m in made if m.kind == "relist"]
+        with db() as s:
+            for a in s.scalars(select(BoosterAction).where(BoosterAction.status == "approved")):
+                a.status = "done"
+                it = s.get(Item, a.item_id)  # what a done relist does: back online now, counter up
+                it.published_at, it.relist_count = days(0) + timedelta(hours=h), it.relist_count + 1
+    # fewest likes then fewest views, one at a time, 3 h apart, 4 in a day at most
+    assert order == [(0, ids[9003]), (3, ids[9002]), (6, ids[9001]), (9, ids[9004])]
+
+
+def test_relist_rotates_the_cover_photo(db, cfg, tmp_path):
+    cfg.booster.relist_rotate_cover = True
+    i = live_item(db, 9001, published_at=days(-40), price_set_at=days(-40))
+    with db() as s:
+        batch = IntakeBatch(source_path="x", mode="folder", signature="rot")
+        s.add(batch)
+        s.flush()
+        for n in range(3):
+            s.add(Photo(id=f"ph_{n}", sha256=str(n).ljust(64, "0"), batch_id=batch.id, item_id=i, position=n,
+                        original_path=str(tmp_path / f"{n}.jpg"), upload_path=str(tmp_path / f"{n}.jpg"), excluded=False))
+        s.add(BoosterAction(item_id=i, kind="relist", params={}, reason="t", status="approved", decided_at=days(0)))
+    seen = []
+
+    class A(Api):
+        def relist(self, vid, paths, description=None):
+            seen.append([p.name for p in paths])
+            return {"id": 10001}
+
+    res, _ = run_exec(cfg, db, A())
+    assert res[0].outcome == "done" and seen == [["1.jpg", "0.jpg", "2.jpg"]]
+
+
+def test_relists_only_in_the_evening_hours(db, cfg):
+    b = cfg.booster
+    b.relist_after_days, b.relist_daily_max, b.relist_min_gap_h, b.relist_hours = 0.5, 4, 1.5, "17:00-22:00"
+    cfg.timezone = "Europe/Paris"
+    for vid in range(9001, 9007):
+        i = live_item(db, vid, published_at=datetime(2026, 12, 14, 17, tzinfo=UTC), price_set_at=datetime(2026, 12, 14, tzinfo=UTC))
+        with db() as s:
+            s.add(ItemSnapshot(item_id=i, ts=datetime(2026, 12, 15, 1, tzinfo=UTC), views=0, favourites=0))
+    hours = []
+    t = datetime(2026, 12, 15, 5, tzinfo=UTC)  # 06:00 Paris
+    while t < datetime(2026, 12, 16, 5, tzinfo=UTC):
+        if any(m.kind == "relist" for m in booster.propose_all(cfg, None, session=db, now=t)):
+            hours.append(t.astimezone(ZoneInfo("Europe/Paris")).strftime("%H:%M"))
+        t += timedelta(minutes=15)
+    assert hours == ["17:00", "18:30", "20:00", "21:30"]  # 4 in the evening, 1 h 30 apart, nothing at night
+
+
+def test_no_relist_while_a_fresh_like_waits_for_its_offer(db, cfg):
+    b = cfg.booster
+    b.relist_after_days, b.offer_after_like_h, b.max_relists_per_item = 0.5, 6, 3
+    i = live_item(db, 9001, published_at=days(-2), price_set_at=days(0))
+    with db() as s:
+        s.add(ItemSnapshot(item_id=i, ts=days(0) - timedelta(hours=1), views=3, favourites=1))
+    api = Api(likers=[{"item_id": 9001, "user_id": 1, "login": "x", "at": (days(0) - timedelta(hours=2)).isoformat()}])
+    assert booster.propose_all(cfg, api, session=db, now=days(0)) == []          # like 2 h old: offer not due yet
+    assert booster.propose_all(cfg, None, session=db, now=days(0) + timedelta(hours=3)) == []  # remembered without a read
+    made = booster.propose_all(cfg, None, session=db, now=days(0) + timedelta(hours=6))
+    assert [m.kind for m in made] == ["relist"]                                  # 8 h after the like: free again
+
+
+def test_relist_sends_a_ntfy_confirmation(db, cfg, monkeypatch):
+    sent = []
+    monkeypatch.setattr(booster, "ntfy", lambda c, msg, **kw: sent.append((msg, kw)) or True)
+    i = live_item(db, 9001, published_at=days(-40), price_set_at=days(-40))
+    with db() as s:
+        s.get(Item, i).title = "Jupe en lin"
+        s.add(BoosterAction(item_id=i, kind="relist", params={}, reason="t", status="approved", decided_at=days(0)))
+    res, _ = run_exec(cfg, db, Api())
+    assert res[0].outcome == "done"
+    msg, kw = sent[0]
+    assert kw["title"] == "Annonce republiée" and "Jupe en lin" in msg and kw["click"].endswith("/items/10001")
+
+
+def test_ntfy_is_off_without_a_topic_and_never_raises():
+    from autolister.config import NtfyCfg
+    from autolister.notify import ntfy
+
+    assert ntfy(NtfyCfg(), "x") is False
+
+    def boom(req, timeout):
+        raise OSError("down")
+    assert ntfy(NtfyCfg(topic="t"), "x", title="Annonce republiée", opener=boom) is False

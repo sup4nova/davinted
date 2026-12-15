@@ -18,7 +18,7 @@ from sqlalchemy import func, select
 from ..config import Settings
 from ..db import session as db_session
 from ..models import BoosterAction, Item, ScheduleState
-from ..vinted.api import VintedApi, VintedBlocked, VintedError
+from ..vinted.api import VintedApi, VintedBlocked, VintedError, VintedRateLimited
 from . import jobs
 from .booster import execute_approved, propose_all
 from .collect import check_gone, collect_market, collect_own, fetch_details
@@ -44,6 +44,7 @@ class Worker:
         self.rng = rng or random.Random()
         self.publish_not_before = now()
         self.paused: dict[str, str] = {}  # task -> why (a refusal pauses that task, a human resumes)
+        self.backoff: dict[str, tuple[datetime, float]] = {}  # task -> (not before, last wait in s)
 
     # -- schedule bookkeeping --------------------------------------------------------------
 
@@ -87,15 +88,31 @@ class Worker:
         for name, fn in self._tasks():
             if name in self.paused:
                 continue
+            if name in self.backoff and self.now() < self.backoff[name][0]:
+                continue
             try:
                 if fn():
                     ran.append(name)
+                self.backoff.pop(name, None)
             except VintedBlocked as exc:
-                self.paused[name] = str(exc)
-                self.deps.notifier.send_text(f"« {name} » en pause : Vinted a refusé une requête ({exc}). Pas de nouvel essai.")
+                self._back_off(name, exc)
             except Exception:
                 log.exception("task failed", extra={"data": {"task": name}})
         return ran
+
+    #: After a 429: 30 min, doubled at each new refusal, up to 6 h. After a 403 / anti-bot page: 6 h.
+    RATE_LIMIT_FIRST_WAIT_S, MAX_WAIT_S = 1800.0, 6 * 3600.0
+
+    def _back_off(self, name: str, exc: VintedBlocked) -> None:
+        """A refused task waits, then tries again on its own; nothing is retried before the wait ends."""
+        if isinstance(exc, VintedRateLimited):
+            last = self.backoff.get(name, (None, 0.0))[1]
+            wait = min(self.MAX_WAIT_S, last * 2 if last else self.RATE_LIMIT_FIRST_WAIT_S)
+        else:
+            wait = self.MAX_WAIT_S
+        self.backoff[name] = (self.now() + timedelta(seconds=wait), wait)
+        log.warning("task refused by Vinted, waiting", extra={"data": {"task": name, "wait_s": wait, "error": str(exc)[:160]}})
+        self.deps.notifier.send_text(f"« {name} » en pause {int(wait // 60)} min : Vinted a refusé une requête ({exc}). Nouvel essai ensuite.")
 
     # -- scheduled tasks (each returns True when it did something) ---------------------------
 
@@ -109,6 +126,7 @@ class Worker:
         yield "collect_own", self._collect_own
         yield "collect_market", self._collect_market
         yield "booster_propose", self._booster_propose
+        yield "booster_relist", self._booster_relist
         yield "sourcing", self._sourcing
         yield "digest", self._digest
         yield "price_watch", self._price_watch
@@ -179,8 +197,15 @@ class Worker:
         keywords.refresh(session=self.session)
         return True
 
+    def _booster_relist(self) -> bool:
+        """Relist (and price-drop) proposals between two daily runs: database only, no liker read on Vinted."""
+        if not self._due("booster_relist", self.cfg.booster.relist_check_every_h * 3600):
+            return False
+        self._ran("booster_relist")
+        return bool(propose_all(self.cfg, None, session=self.session))
+
     def _booster_propose(self) -> bool:
-        if not self._due("booster_propose", 24 * 3600):
+        if not self._due("booster_propose", self.cfg.booster.offers_check_every_h * 3600):
             return False
         self._ran("booster_propose")
         propose_all(self.cfg, self.deps.account(), session=self.session)

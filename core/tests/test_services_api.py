@@ -330,3 +330,30 @@ def test_rotate_photo_rebuilds_the_derived_copies_and_validates(db, cfg, tmp_pat
             services.rotate_photo(*bad, cfg, session=db)
     with db() as s:
         assert s.get(Photo, rec.id).rotation == 0
+
+
+def test_a_429_makes_a_task_wait_longer_each_time_then_retry_on_its_own(db, cfg):
+    from autolister.vinted.api import VintedRateLimited
+
+    w = worker(cfg, db)
+    calls = []
+
+    def flaky():
+        calls.append(w.clock[0])
+        if len(calls) <= 2:
+            raise VintedRateLimited("x: HTTP 429")
+        return True
+
+    w._tasks = lambda: iter([("flaky", flaky)])
+    w.tick()
+    w.clock[0] += timedelta(minutes=29)
+    w.tick()
+    assert len(calls) == 1                                   # waiting 30 min
+    w.clock[0] += timedelta(minutes=2)
+    w.tick()
+    assert len(calls) == 2                                   # refused again: now 60 min
+    w.clock[0] += timedelta(minutes=59)
+    w.tick()
+    assert len(calls) == 2
+    w.clock[0] += timedelta(minutes=2)
+    assert w.tick() == ["flaky"] and "flaky" not in w.backoff
